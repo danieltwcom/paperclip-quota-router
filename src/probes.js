@@ -115,7 +115,16 @@ export function parseAgyUsageOutput(text) {
 
 export async function probeGeminiQuota(agyExe) {
   try {
-    const { stdout } = await execFileAsync(agyExe, ["usage"], { timeout: 20_000, maxBuffer: 1024 * 1024 });
+    const home = process.env.USERPROFILE || process.env.HOME || os.homedir();
+    const env = {
+      ...process.env,
+      ...(home ? { USERPROFILE: home, HOME: home } : {}),
+    };
+    const { stdout } = await execFileAsync(agyExe, ["usage"], {
+      timeout: 20_000,
+      maxBuffer: 1024 * 1024,
+      env,
+    });
     return parseAgyUsageOutput(stdout);
   } catch (err) {
     return {

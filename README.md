@@ -82,6 +82,30 @@ flowchart LR
 
 ---
 
+## Paperclip Plugin + Dashboard Widget (Recommended)
+
+`paperclip-quota-router` also ships as a local Paperclip plugin (`doubledlab.quota-router`) so Paperclip itself starts and stops the worker with `paperclipai run` and renders a live **Quota Router** card on the Paperclip Dashboard:
+
+1. **Install dependencies:**
+   ```bash
+   npm install
+   ```
+2. **Register the local plugin in Paperclip:**
+   ```bash
+   curl -X POST http://localhost:3100/api/plugins/install \
+     -H "content-type: application/json" \
+     -d '{"packageName":"/absolute/path/to/paperclip-quota-router","isLocalPath":true}'
+   ```
+   *(Or install from the Paperclip Plugin Manager UI using your local path.)*
+
+Once installed and `ready`:
+- **Automatic lifecycle:** Paperclip starts `plugin/worker.js` when the server boots and shuts it down cleanly when Paperclip stops.
+- **Schedule + Events:** Reconciles every 3 minutes (`*/3 * * * *`) via `reconcile-quotas` and reacts to `agent.run.failed`, `agent.status_changed`, and `agent.run.finished` domain events.
+- **Dashboard Widget:** Displays live **Gemini**, **Codex**, **Claude All**, and **Claude Fable** usage bars, active failovers/downgrades, expandable agent/switch tables, and **Refresh / Dry Run / Reconcile** controls.
+- **Standalone CLI preserved:** `npm run status`, `npm run dry-run`, and `npm run once` continue to work from the terminal alongside the plugin (avoid running `npm run daemon` at the same time as the plugin).
+
+---
+
 ## Policy Configuration Reference
 
 Each agent in `config/policy.json` defines an ordered `profiles` list with explicit `qualityRank` tiers:
@@ -119,14 +143,20 @@ paperclip-quota-router/
 ├── config/
 │   ├── policy.example.json   # Sanitized template policy (committed)
 │   └── policy.json           # Your local studio policy (gitignored)
+├── plugin/
+│   ├── manifest.js           # Paperclip plugin manifest (job + dashboardWidget slot)
+│   ├── worker.js             # Paperclip plugin worker (cron, events, data & actions)
+│   └── ui/
+│       └── index.js          # Paperclip Dashboard Widget component
 ├── src/
 │   ├── cli.js                # CLI entrypoint: status, once [--dry-run], daemon
 │   ├── paperclip.js          # Paperclip REST API client
 │   ├── planner.js            # Quality-first profile selector & clean config builder
 │   ├── probes.js             # Live Gemini, Codex, Claude & reactive quota probes
-│   └── router.js             # Reconciliation loop, state & audit logging
+│   └── router.js             # Reconciliation loop, snapshot builder, state & logging
 └── test/
-    └── router.test.js        # Unit test suite (node --test)
+    ├── plugin.test.js        # Plugin manifest, worker & UI contract tests
+    └── router.test.js        # Core router unit test suite (node --test)
 ```
 
 Runtime state and logs are stored outside the repo under `~/.paperclip/`:

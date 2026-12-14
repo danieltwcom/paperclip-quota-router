@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { fetchAgents, fetchRecentRuns, patchAgent, resetAgentSession } from "./paperclip.js";
-import { buildCleanAdapterConfig, selectProfileForAgent } from "./planner.js";
+import { buildCleanAdapterConfig, profileMatchesAgent, selectProfileForAgent } from "./planner.js";
 import { collectQuotaSnapshot } from "./probes.js";
 
 export const DEFAULT_POLICY_PATH = path.resolve(import.meta.dirname, "..", "config", "policy.json");
@@ -215,4 +215,171 @@ export async function inspectStatus({
   });
 
   return { policy, quotas, agentsById, savedState };
+}
+
+const QUOTA_BUCKET_LABELS = [
+  ["gemini", "Gemini"],
+  ["codex", "Codex"],
+  ["claude_all", "Claude All"],
+  ["claude_fable", "Claude Fable"],
+];
+
+/**
+ * Build a JSON-serializable snapshot for the Paperclip Dashboard Widget and plugin health view.
+ */
+export function buildDashboardSnapshot({
+  policy,
+  quotas = {},
+  agentsById = new Map(),
+  savedState = null,
+  policyPath = DEFAULT_POLICY_PATH,
+  meta = {},
+}) {
+  const quotaRows = QUOTA_BUCKET_LABELS.map(([key, label]) => {
+    const q = quotas?.[key] ?? null;
+    return {
+      key,
+      label,
+      ok: Boolean(q?.ok),
+      worstUsedPct: typeof q?.worstUsedPct === "number" ? q.worstUsedPct : null,
+      fiveHourUsedPct: typeof q?.fiveHourUsedPct === "number" ? q.fiveHourUsedPct : null,
+      weeklyUsedPct: typeof q?.weeklyUsedPct === "number" ? q.weeklyUsedPct : null,
+      resetAt: q?.resetAt ?? null,
+      planType: q?.planType ?? null,
+      reactiveExhausted: Boolean(q?.reactiveExhausted),
+      reactiveAgent: q?.reactiveInfo?.agentName ?? null,
+      error: q?.error ?? (q ? null : "Unavailable"),
+    };
+  });
+
+  const byAdapter = { agy_local: 0, codex_local: 0, claude_local: 0 };
+  let peak = 0;
+  let failover = 0;
+  let downgrade = 0;
+  let deferred = 0;
+  let running = 0;
+  let idle = 0;
+  let missing = 0;
+
+  const agentRows = (policy?.agents ?? []).map((agentPolicy) => {
+    const primaryProfile = agentPolicy.profiles?.[0] ?? null;
+    const primaryRank = primaryProfile?.qualityRank ?? 1;
+    const currentAgent = agentsById.get(agentPolicy.id);
+
+    if (!currentAgent) {
+      missing += 1;
+      return {
+        id: agentPolicy.id,
+        name: agentPolicy.name,
+        roleGroup: agentPolicy.roleGroup ?? null,
+        status: "missing",
+        adapterType: null,
+        model: null,
+        effort: null,
+        qualityRank: null,
+        tier: "missing",
+        primaryAdapter: primaryProfile?.adapterType ?? null,
+        primaryModel: primaryProfile?.model ?? null,
+        isFailover: false,
+        isDowngrade: false,
+        deferred: false,
+        reason: "agent not found in Paperclip",
+        missing: true,
+      };
+    }
+
+    if (currentAgent.status === "running") running += 1;
+    else if (currentAgent.status === "idle") idle += 1;
+
+    if (Object.hasOwn(byAdapter, currentAgent.adapterType)) {
+      byAdapter[currentAgent.adapterType] += 1;
+    } else if (currentAgent.adapterType) {
+      byAdapter[currentAgent.adapterType] = (byAdapter[currentAgent.adapterType] ?? 0) + 1;
+    }
+
+    const cfg = currentAgent.adapterConfig || {};
+    const exactMatchIdx = (agentPolicy.profiles ?? []).findIndex((p) => profileMatchesAgent(currentAgent, p));
+    const matchedProfile =
+      exactMatchIdx >= 0
+        ? agentPolicy.profiles[exactMatchIdx]
+        : (agentPolicy.profiles ?? []).find(
+            (p) => p.adapterType === currentAgent.adapterType && p.model === (cfg.model ?? ""),
+          ) ?? null;
+
+    const activeRank = matchedProfile?.qualityRank ?? primaryRank;
+    const isDowngrade = Boolean(matchedProfile && activeRank > primaryRank);
+    const isFailover = Boolean(
+      matchedProfile &&
+        !isDowngrade &&
+        (matchedProfile.adapterType !== primaryProfile?.adapterType ||
+          matchedProfile.model !== primaryProfile?.model ||
+          exactMatchIdx > 0),
+    );
+
+    if (isDowngrade) downgrade += 1;
+    else if (isFailover) failover += 1;
+    else peak += 1;
+
+    const savedAgent = savedState?.agentProfiles?.[agentPolicy.id] ?? null;
+    const isDeferred = Boolean(savedAgent?.deferred && currentAgent.status === "running");
+    if (isDeferred) deferred += 1;
+
+    const effort = cfg.effort || cfg.modelReasoningEffort || null;
+    const tier = matchedProfile?.tier ?? (isDowngrade ? "downgrade" : isFailover ? "peer" : "peak");
+    const reason =
+      savedAgent?.reason ??
+      (isDowngrade ? "downgrade active" : isFailover ? "peer failover active" : "peak quality active");
+
+    return {
+      id: agentPolicy.id,
+      name: agentPolicy.name,
+      roleGroup: agentPolicy.roleGroup ?? null,
+      status: currentAgent.status ?? "unknown",
+      adapterType: currentAgent.adapterType ?? null,
+      model: cfg.model ?? null,
+      effort: effort || null,
+      qualityRank: activeRank,
+      tier,
+      primaryAdapter: primaryProfile?.adapterType ?? null,
+      primaryModel: primaryProfile?.model ?? null,
+      isFailover,
+      isDowngrade,
+      deferred: isDeferred,
+      reason,
+      missing: false,
+    };
+  });
+
+  const history = Array.isArray(savedState?.history)
+    ? [...savedState.history].reverse().slice(0, 15)
+    : [];
+
+  return {
+    ok: true,
+    lastCheckedAt: meta?.lastCheckedAt ?? savedState?.lastCheckedAt ?? null,
+    reconciling: Boolean(meta?.reconciling),
+    policyPath,
+    pollIntervalSec: policy?.pollIntervalSec ?? 180,
+    thresholds: policy?.thresholds ?? {
+      softPct: 80,
+      hardPct: 93,
+      restorePct: 70,
+      reactiveCooldownMin: 20,
+    },
+    lastRunSummary: meta?.lastRunSummary ?? null,
+    quotas: quotaRows,
+    agents: agentRows,
+    summary: {
+      total: agentRows.length,
+      peak,
+      failover,
+      downgrade,
+      deferred,
+      running,
+      idle,
+      missing,
+      byAdapter,
+    },
+    history,
+  };
 }

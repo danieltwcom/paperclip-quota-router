@@ -1,15 +1,23 @@
 {
   "name": "paperclip-quota-router",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Role-aware 3-subscription quota monitor and auto-failover controller for Paperclip AI",
   "type": "module",
   "private": true,
+  "paperclipPlugin": {
+    "manifest": "./plugin/manifest.js",
+    "worker": "./plugin/worker.js",
+    "ui": "./plugin/ui"
+  },
   "scripts": {
     "test": "node --test \"test/**/*.test.js\"",
     "status": "node src/cli.js status",
     "dry-run": "node src/cli.js once --dry-run",
     "once": "node src/cli.js once",
     "daemon": "node src/cli.js daemon"
+  },
+  "dependencies": {
+    "@paperclipai/plugin-sdk": ">=2026.1207.0"
   },
   "engines": {
     "node": ">=24.0.0"

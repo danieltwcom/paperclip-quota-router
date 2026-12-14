@@ -1,0 +1,462 @@
+import { definePlugin, runWorker } from "@paperclipai/plugin-sdk";
+
+import { fetchAgents } from "../src/paperclip.js";
+import {
+  DEFAULT_POLICY_PATH,
+  appendLog,
+  buildDashboardSnapshot,
+  inspectStatus,
+  loadPolicy,
+  loadState,
+  runReconcileOnce,
+} from "../src/router.js";
+
+const CACHE_TTL_MS = 60_000;
+const SAVED_STATE_FRESH_MS = 180_000;
+
+function emptyErrorSnapshot(policyPath, errorMessage, meta = {}) {
+  return {
+    ok: false,
+    error: errorMessage,
+    lastCheckedAt: meta.lastCheckedAt ?? null,
+    reconciling: Boolean(meta.reconciling),
+    policyPath,
+    pollIntervalSec: 180,
+    thresholds: { softPct: 80, hardPct: 93, restorePct: 70, reactiveCooldownMin: 20 },
+    lastRunSummary: meta.lastRunSummary ?? null,
+    quotas: [],
+    agents: [],
+    summary: {
+      total: 0,
+      peak: 0,
+      failover: 0,
+      downgrade: 0,
+      deferred: 0,
+      running: 0,
+      idle: 0,
+      missing: 0,
+      byAdapter: { agy_local: 0, codex_local: 0, claude_local: 0 },
+    },
+    history: [],
+  };
+}
+
+export function createQuotaRouterPlugin(deps = {}) {
+  const api = {
+    fetchAgents: deps.fetchAgents ?? fetchAgents,
+    appendLog: deps.appendLog ?? appendLog,
+    buildDashboardSnapshot: deps.buildDashboardSnapshot ?? buildDashboardSnapshot,
+    inspectStatus: deps.inspectStatus ?? inspectStatus,
+    loadPolicy: deps.loadPolicy ?? loadPolicy,
+    loadState: deps.loadState ?? loadState,
+    runReconcileOnce: deps.runReconcileOnce ?? runReconcileOnce,
+    defaultPolicyPath: deps.defaultPolicyPath ?? DEFAULT_POLICY_PATH,
+  };
+
+  let ctxRef = null;
+  let policyPathOverride = null;
+  let cachedInspect = null;
+  let inFlightReconcile = null;
+  let pendingTrigger = null;
+  let debounceTimer = null;
+  let startupTimer = null;
+  let shuttingDown = false;
+  let lastRunSummary = null;
+  let lastError = null;
+
+  function resolvePolicyPath() {
+    return policyPathOverride || api.defaultPolicyPath;
+  }
+
+  function hasDeferredAgents() {
+    const profiles = cachedInspect?.savedState?.agentProfiles;
+    if (!profiles || typeof profiles !== "object") return false;
+    return Object.values(profiles).some((entry) => entry && entry.deferred === true);
+  }
+
+  async function logActivityBestEffort(companyId, message, metadata) {
+    if (!ctxRef || !companyId) return;
+    try {
+      await ctxRef.activity.log({
+        companyId,
+        message,
+        entityType: "plugin",
+        metadata,
+      });
+    } catch {
+      // Best-effort: activity.log may require company scope in some contexts
+    }
+  }
+
+  async function executeReconcile(trigger) {
+    const policyPath = resolvePolicyPath();
+    const res = await api.runReconcileOnce({ policyPath, dryRun: false });
+    const [agents, savedState] = await Promise.all([
+      api.fetchAgents(res.policy.paperclipBaseUrl, res.policy.companyId),
+      api.loadState(),
+    ]);
+    const agentsById = new Map(agents.map((a) => [a.id, a]));
+    const checkedAt = savedState?.lastCheckedAt ?? new Date().toISOString();
+
+    cachedInspect = {
+      atMs: Date.now(),
+      policyPath,
+      policy: res.policy,
+      quotas: res.quotas,
+      agentsById,
+      savedState,
+    };
+
+    const switched = res.decisions.filter((d) => d.changed && !d.deferred);
+    const deferred = res.decisions.filter((d) => d.deferred);
+    lastRunSummary = {
+      at: checkedAt,
+      trigger,
+      total: res.decisions.length,
+      changed: switched.length,
+      deferred: deferred.length,
+      error: null,
+    };
+    lastError = null;
+
+    if (switched.length > 0) {
+      for (const d of switched) {
+        ctxRef?.logger.info("Quota router switched agent profile", {
+          trigger,
+          agentId: d.agentId,
+          name: d.name,
+          adapterType: d.targetProfile.adapterType,
+          model: d.targetProfile.model,
+          reason: d.reason,
+        });
+      }
+      await logActivityBestEffort(
+        res.policy.companyId,
+        `Quota Router switched ${switched.length} agent(s): ${switched
+          .map((d) => `${d.name} -> ${d.targetProfile.adapterType}/${d.targetProfile.model}`)
+          .join(", ")}`,
+        {
+          trigger,
+          switchedCount: switched.length,
+          deferredCount: deferred.length,
+        },
+      );
+    }
+
+    return { res, agentsById, savedState };
+  }
+
+  async function runSerializedReconcile(trigger) {
+    if (shuttingDown) return null;
+
+    if (inFlightReconcile) {
+      pendingTrigger = trigger;
+      return inFlightReconcile;
+    }
+
+    inFlightReconcile = (async () => {
+      try {
+        let currentTrigger = trigger;
+        let lastResult = null;
+        while (!shuttingDown && currentTrigger) {
+          pendingTrigger = null;
+          lastResult = await executeReconcile(currentTrigger);
+          currentTrigger = pendingTrigger;
+        }
+        return lastResult;
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        lastError = message;
+        lastRunSummary = {
+          at: new Date().toISOString(),
+          trigger,
+          total: cachedInspect?.policy?.agents?.length ?? 0,
+          changed: 0,
+          deferred: 0,
+          error: message,
+        };
+        ctxRef?.logger.error("Quota router reconcile failed", { trigger, error: message });
+        await api.appendLog(`ERROR (${trigger}) ${message}`).catch(() => {});
+        throw err;
+      } finally {
+        inFlightReconcile = null;
+      }
+    })();
+
+    return inFlightReconcile;
+  }
+
+  function scheduleDebouncedReconcile(trigger, delayMs = 2000) {
+    if (shuttingDown) return;
+    if (debounceTimer) clearTimeout(debounceTimer);
+    debounceTimer = setTimeout(() => {
+      debounceTimer = null;
+      void runSerializedReconcile(trigger).catch(() => {});
+    }, delayMs);
+    debounceTimer.unref?.();
+  }
+
+  async function getSnapshot({ fresh = false } = {}) {
+    const policyPath = resolvePolicyPath();
+    try {
+      const now = Date.now();
+      let policy;
+      let quotas;
+      let agentsById;
+      let savedState;
+
+      const cacheFresh =
+        !fresh &&
+        cachedInspect &&
+        cachedInspect.policyPath === policyPath &&
+        now - cachedInspect.atMs <= CACHE_TTL_MS;
+
+      if (cacheFresh) {
+        policy = cachedInspect.policy;
+        quotas = cachedInspect.quotas;
+        savedState = await api.loadState();
+        const agents = await api.fetchAgents(policy.paperclipBaseUrl, policy.companyId);
+        agentsById = new Map(agents.map((a) => [a.id, a]));
+      } else if (!fresh) {
+        const [loadedPolicy, loadedState] = await Promise.all([
+          api.loadPolicy(policyPath),
+          api.loadState(),
+        ]);
+        const stateAgeMs = loadedState?.lastCheckedAt
+          ? now - Date.parse(loadedState.lastCheckedAt)
+          : Infinity;
+        const hasUsableSavedQuotas =
+          Number.isFinite(stateAgeMs) &&
+          stateAgeMs >= 0 &&
+          stateAgeMs <= SAVED_STATE_FRESH_MS &&
+          loadedState?.quotas &&
+          Object.keys(loadedState.quotas).length > 0;
+
+        if (hasUsableSavedQuotas) {
+          policy = loadedPolicy;
+          quotas = loadedState.quotas;
+          savedState = loadedState;
+          const agents = await api.fetchAgents(policy.paperclipBaseUrl, policy.companyId);
+          agentsById = new Map(agents.map((a) => [a.id, a]));
+          cachedInspect = {
+            atMs: now - Math.min(stateAgeMs, CACHE_TTL_MS),
+            policyPath,
+            policy,
+            quotas,
+            agentsById,
+            savedState,
+          };
+        } else {
+          const live = await api.inspectStatus({ policyPath });
+          policy = live.policy;
+          quotas = live.quotas;
+          agentsById = live.agentsById;
+          savedState = live.savedState;
+          cachedInspect = {
+            atMs: now,
+            policyPath,
+            policy,
+            quotas,
+            agentsById,
+            savedState,
+          };
+        }
+      } else {
+        const live = await api.inspectStatus({ policyPath });
+        policy = live.policy;
+        quotas = live.quotas;
+        agentsById = live.agentsById;
+        savedState = live.savedState;
+        cachedInspect = {
+          atMs: now,
+          policyPath,
+          policy,
+          quotas,
+          agentsById,
+          savedState,
+        };
+      }
+
+      lastError = null;
+      return api.buildDashboardSnapshot({
+        policy,
+        quotas,
+        agentsById,
+        savedState,
+        policyPath,
+        meta: {
+          reconciling: Boolean(inFlightReconcile),
+          lastCheckedAt:
+            savedState?.lastCheckedAt ??
+            (cachedInspect ? new Date(cachedInspect.atMs).toISOString() : null),
+          lastRunSummary,
+        },
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      lastError = message;
+      return emptyErrorSnapshot(policyPath, message, {
+        reconciling: Boolean(inFlightReconcile),
+        lastCheckedAt: cachedInspect?.savedState?.lastCheckedAt ?? null,
+        lastRunSummary,
+      });
+    }
+  }
+
+  return definePlugin({
+    async setup(ctx) {
+      ctxRef = ctx;
+      shuttingDown = false;
+
+      ctx.jobs.register("reconcile-quotas", async (job) => {
+        await runSerializedReconcile(`job:${job.trigger}`);
+      });
+
+      ctx.events.on("agent.run.failed", async () => {
+        scheduleDebouncedReconcile("event:agent.run.failed", 2500);
+      });
+
+      ctx.events.on("agent.status_changed", async () => {
+        if (hasDeferredAgents()) {
+          scheduleDebouncedReconcile("event:agent.status_changed", 1500);
+        }
+      });
+
+      ctx.events.on("agent.run.finished", async () => {
+        if (hasDeferredAgents()) {
+          scheduleDebouncedReconcile("event:agent.run.finished", 1500);
+        }
+      });
+
+      ctx.data.register("snapshot", async (params) => {
+        return getSnapshot({ fresh: params?.fresh === true });
+      });
+
+      ctx.actions.register("refresh", async () => {
+        return getSnapshot({ fresh: true });
+      });
+
+      ctx.actions.register("dry-run", async () => {
+        const policyPath = resolvePolicyPath();
+        const dry = await api.runReconcileOnce({ policyPath, dryRun: true });
+        const [agents, savedState] = await Promise.all([
+          api.fetchAgents(dry.policy.paperclipBaseUrl, dry.policy.companyId),
+          api.loadState(),
+        ]);
+        const agentsById = new Map(agents.map((a) => [a.id, a]));
+        cachedInspect = {
+          atMs: Date.now(),
+          policyPath,
+          policy: dry.policy,
+          quotas: dry.quotas,
+          agentsById,
+          savedState,
+        };
+        const snapshot = api.buildDashboardSnapshot({
+          policy: dry.policy,
+          quotas: dry.quotas,
+          agentsById,
+          savedState,
+          policyPath,
+          meta: {
+            reconciling: Boolean(inFlightReconcile),
+            lastCheckedAt: new Date().toISOString(),
+            lastRunSummary,
+          },
+        });
+        const items = dry.decisions
+          .filter((d) => d.changed || d.deferred)
+          .map((d) => ({
+            agentId: d.agentId,
+            name: d.name,
+            deferred: Boolean(d.deferred),
+            adapterChanged: Boolean(d.adapterChanged),
+            targetAdapter: d.targetProfile?.adapterType ?? null,
+            targetModel: d.targetProfile?.model ?? null,
+            reason: d.reason,
+          }));
+        return {
+          snapshot,
+          planned: {
+            total: dry.decisions.length,
+            wouldChange: dry.decisions.filter((d) => d.changed && !d.deferred).length,
+            deferred: dry.decisions.filter((d) => d.deferred).length,
+            items,
+          },
+        };
+      });
+
+      ctx.actions.register("reconcile", async () => {
+        await runSerializedReconcile("manual");
+        const snapshot = await getSnapshot({ fresh: false });
+        return {
+          snapshot,
+          applied: lastRunSummary,
+        };
+      });
+
+      ctx.logger.info("Quota router plugin worker started", {
+        policyPath: resolvePolicyPath(),
+      });
+      await api.appendLog("Quota router plugin worker started").catch(() => {});
+
+      startupTimer = setTimeout(() => {
+        startupTimer = null;
+        void runSerializedReconcile("startup").catch(() => {});
+      }, 2000);
+      startupTimer.unref?.();
+    },
+
+    async onValidateConfig(config) {
+      if (config?.policyPath !== undefined && typeof config.policyPath !== "string") {
+        return { ok: false, errors: ["policyPath must be a string"] };
+      }
+      return { ok: true };
+    },
+
+    async onConfigChanged(newConfig) {
+      if (typeof newConfig?.policyPath === "string") {
+        policyPathOverride = newConfig.policyPath.trim() || null;
+      } else if (newConfig?.policyPath === undefined || newConfig?.policyPath === null) {
+        policyPathOverride = null;
+      }
+      cachedInspect = null;
+    },
+
+    async onHealth() {
+      return {
+        status: lastError ? "degraded" : "ok",
+        message: lastError
+          ? `Last reconcile error: ${lastError}`
+          : lastRunSummary
+            ? `Last run (${lastRunSummary.trigger}): ${lastRunSummary.changed} switched, ${lastRunSummary.deferred} deferred`
+            : "Quota router plugin active",
+        details: {
+          policyPath: resolvePolicyPath(),
+          lastCheckedAt: cachedInspect?.savedState?.lastCheckedAt ?? null,
+          reconciling: Boolean(inFlightReconcile),
+          lastRunSummary,
+          lastError,
+        },
+      };
+    },
+
+    async onShutdown() {
+      shuttingDown = true;
+      if (debounceTimer) {
+        clearTimeout(debounceTimer);
+        debounceTimer = null;
+      }
+      if (startupTimer) {
+        clearTimeout(startupTimer);
+        startupTimer = null;
+      }
+      ctxRef?.logger.info("Quota router plugin worker stopped");
+      await api.appendLog("Quota router plugin worker stopped").catch(() => {});
+    },
+  });
+}
+
+const plugin = createQuotaRouterPlugin();
+export default plugin;
+runWorker(plugin, import.meta.url);
