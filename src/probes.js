@@ -1,0 +1,455 @@
+import { execFile } from "node:child_process";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
+
+const QUOTA_ERROR_RE =
+  /quota|429|rate[_\s-]?limit|resource[_\s]exhausted|usage[_\s]+limit|limit[_\s]+reached|too\s+many\s+requests/i;
+
+function num(value) {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function isoFromEpochOrString(value) {
+  if (typeof value === "number" && Number.isFinite(value)) {
+    const ms = value > 1e12 ? value : value * 1000;
+    const d = new Date(ms);
+    return Number.isFinite(d.getTime()) ? d.toISOString() : null;
+  }
+  if (typeof value === "string" && value.trim().length > 0) {
+    const d = new Date(value.trim());
+    return Number.isFinite(d.getTime()) ? d.toISOString() : value.trim();
+  }
+  return null;
+}
+
+function maxUsed(fiveHourUsedPct, weeklyUsedPct) {
+  const vals = [fiveHourUsedPct, weeklyUsedPct].filter((v) => typeof v === "number" && Number.isFinite(v));
+  return vals.length > 0 ? Math.max(...vals) : null;
+}
+
+function pickEarliestReset(...candidates) {
+  const parsed = candidates
+    .map((c) => {
+      const iso = isoFromEpochOrString(c);
+      return iso ? { iso, ms: Date.parse(iso) } : null;
+    })
+    .filter((x) => x && Number.isFinite(x.ms));
+  parsed.sort((a, b) => a.ms - b.ms);
+  return parsed[0]?.iso ?? null;
+}
+
+/**
+ * Parse `agy usage` TSV output for the Gemini Models bucket.
+ */
+export function parseAgyUsageOutput(text) {
+  if (typeof text !== "string" || text.trim().length === 0) {
+    return {
+      ok: false,
+      bucket: "gemini",
+      fiveHourUsedPct: null,
+      weeklyUsedPct: null,
+      worstUsedPct: null,
+      resetAt: null,
+      error: "Empty agy usage output",
+    };
+  }
+
+  let fiveHourUsedPct = null;
+  let weeklyUsedPct = null;
+  let fiveReset = null;
+  let weeklyReset = null;
+
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const cols = line.split("\t").map((c) => c.trim());
+    if (cols.length < 3) continue;
+    const [bucketLabel, windowLabel, valRaw, resetRaw] = cols;
+    if (!/^gemini\b/i.test(bucketLabel)) continue;
+    if (/disabled/i.test(valRaw)) continue;
+    const match = /(\d+(?:\.\d+)?)\s*%/.exec(valRaw);
+    if (!match) continue;
+    const remainingPct = Math.max(0, Math.min(100, Number(match[1])));
+    const usedPct = Math.round((100 - remainingPct) * 10) / 10;
+
+    if (/five\s*hour/i.test(windowLabel)) {
+      fiveHourUsedPct = usedPct;
+      if (resetRaw) fiveReset = resetRaw;
+    } else if (/weekly/i.test(windowLabel)) {
+      weeklyUsedPct = usedPct;
+      if (resetRaw) weeklyReset = resetRaw;
+    }
+  }
+
+  const worstUsedPct = maxUsed(fiveHourUsedPct, weeklyUsedPct);
+  if (worstUsedPct === null) {
+    return {
+      ok: false,
+      bucket: "gemini",
+      fiveHourUsedPct: null,
+      weeklyUsedPct: null,
+      worstUsedPct: null,
+      resetAt: null,
+      error: "Could not parse Gemini Models rows from agy usage",
+    };
+  }
+
+  return {
+    ok: true,
+    bucket: "gemini",
+    fiveHourUsedPct,
+    weeklyUsedPct,
+    worstUsedPct,
+    resetAt: pickEarliestReset(
+      fiveHourUsedPct !== null && fiveHourUsedPct >= 93 ? fiveReset : null,
+      weeklyUsedPct !== null && weeklyUsedPct >= 93 ? weeklyReset : null,
+      weeklyReset,
+      fiveReset,
+    ),
+  };
+}
+
+export async function probeGeminiQuota(agyExe) {
+  try {
+    const { stdout } = await execFileAsync(agyExe, ["usage"], { timeout: 20_000, maxBuffer: 1024 * 1024 });
+    return parseAgyUsageOutput(stdout);
+  } catch (err) {
+    return {
+      ok: false,
+      bucket: "gemini",
+      fiveHourUsedPct: null,
+      weeklyUsedPct: null,
+      worstUsedPct: null,
+      resetAt: null,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+/**
+ * Parse ChatGPT `backend-api/wham/usage` payload.
+ */
+export function parseCodexUsageResponse(body) {
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return {
+      ok: false,
+      bucket: "codex",
+      planType: null,
+      allowed: null,
+      limitReached: null,
+      fiveHourUsedPct: null,
+      weeklyUsedPct: null,
+      worstUsedPct: null,
+      resetAt: null,
+      error: "Invalid Codex usage payload",
+    };
+  }
+
+  const rate = body.rate_limit && typeof body.rate_limit === "object" ? body.rate_limit : {};
+  const fiveHourUsedPct = num(rate.primary_window?.used_percent);
+  const weeklyUsedPct = num(rate.secondary_window?.used_percent);
+  const allowed = typeof rate.allowed === "boolean" ? rate.allowed : null;
+  const limitReached = typeof rate.limit_reached === "boolean" ? rate.limit_reached : null;
+
+  let worstUsedPct = maxUsed(fiveHourUsedPct, weeklyUsedPct);
+  if (limitReached === true || allowed === false) {
+    worstUsedPct = Math.max(worstUsedPct ?? 0, 100);
+  }
+
+  if (worstUsedPct === null) {
+    return {
+      ok: false,
+      bucket: "codex",
+      planType: typeof body.plan_type === "string" ? body.plan_type : null,
+      allowed,
+      limitReached,
+      fiveHourUsedPct,
+      weeklyUsedPct,
+      worstUsedPct: null,
+      resetAt: null,
+      error: "Missing primary/secondary usage percentages in Codex payload",
+    };
+  }
+
+  return {
+    ok: true,
+    bucket: "codex",
+    planType: typeof body.plan_type === "string" ? body.plan_type : null,
+    allowed,
+    limitReached,
+    fiveHourUsedPct,
+    weeklyUsedPct,
+    worstUsedPct,
+    resetAt: pickEarliestReset(rate.primary_window?.reset_at, rate.secondary_window?.reset_at),
+  };
+}
+
+export async function probeCodexQuota(
+  authPath = path.join(os.homedir(), ".codex", "auth.json"),
+  fetchImpl = fetch,
+) {
+  try {
+    const raw = await fs.readFile(authPath, "utf8");
+    const auth = JSON.parse(raw);
+    const token = auth?.tokens?.access_token ?? auth?.accessToken;
+    const accountId = auth?.tokens?.account_id ?? auth?.accountId;
+    if (typeof token !== "string" || token.trim().length === 0) {
+      throw new Error("Codex OAuth access token missing");
+    }
+    const headers = { Authorization: `Bearer ${token.trim()}` };
+    if (typeof accountId === "string" && accountId.trim().length > 0) {
+      headers["ChatGPT-Account-Id"] = accountId.trim();
+    }
+    const res = await fetchImpl("https://chatgpt.com/backend-api/wham/usage", {
+      headers,
+      redirect: "error",
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!res.ok) {
+      await res.body?.cancel?.();
+      throw new Error(`Codex usage HTTP ${res.status}`);
+    }
+    const body = await res.json();
+    return parseCodexUsageResponse(body);
+  } catch (err) {
+    return {
+      ok: false,
+      bucket: "codex",
+      planType: null,
+      allowed: null,
+      limitReached: null,
+      fiveHourUsedPct: null,
+      weeklyUsedPct: null,
+      worstUsedPct: null,
+      resetAt: null,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+/**
+ * Parse Anthropic `api/oauth/usage` payload into `claude_all` and scoped `claude_fable`.
+ */
+export function parseClaudeUsageResponse(body) {
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    const err = {
+      ok: false,
+      fiveHourUsedPct: null,
+      weeklyUsedPct: null,
+      worstUsedPct: null,
+      resetAt: null,
+      error: "Invalid Claude usage payload",
+    };
+    return {
+      claude_all: { ...err, bucket: "claude_all" },
+      claude_fable: { ...err, bucket: "claude_fable" },
+    };
+  }
+
+  const limits = Array.isArray(body.limits) ? body.limits : [];
+  const weeklyAllEntry = limits.find((l) => l && l.kind === "weekly_all");
+  const sessionEntry = limits.find((l) => l && l.kind === "session");
+
+  const fiveHourUsedPct =
+    num(body.five_hour?.utilization_precise) ??
+    num(body.five_hour?.utilization) ??
+    num(sessionEntry?.percent_precise) ??
+    num(sessionEntry?.percent);
+
+  const weeklyUsedPct =
+    num(body.seven_day?.utilization_precise) ??
+    num(body.seven_day?.utilization) ??
+    num(weeklyAllEntry?.percent_precise) ??
+    num(weeklyAllEntry?.percent);
+
+  const allResetAt = pickEarliestReset(
+    body.five_hour?.resets_at ?? sessionEntry?.resets_at,
+    body.seven_day?.resets_at ?? weeklyAllEntry?.resets_at,
+  );
+
+  const allWorst = maxUsed(fiveHourUsedPct, weeklyUsedPct);
+  const claudeAll =
+    allWorst === null
+      ? {
+          ok: false,
+          bucket: "claude_all",
+          fiveHourUsedPct: null,
+          weeklyUsedPct: null,
+          worstUsedPct: null,
+          resetAt: null,
+          error: "Missing Claude utilization fields",
+        }
+      : {
+          ok: true,
+          bucket: "claude_all",
+          fiveHourUsedPct,
+          weeklyUsedPct,
+          worstUsedPct: allWorst,
+          resetAt: allResetAt,
+        };
+
+  const fableEntry = limits.find((l) => {
+    if (!l || typeof l !== "object") return false;
+    const modelName = `${l.scope?.model?.display_name ?? ""} ${l.scope?.model?.id ?? ""}`;
+    return /fable/i.test(modelName);
+  });
+
+  const fablePct = num(fableEntry?.percent_precise) ?? num(fableEntry?.percent);
+  const claudeFable =
+    fablePct !== null
+      ? {
+          ok: true,
+          bucket: "claude_fable",
+          fiveHourUsedPct: null,
+          weeklyUsedPct: fablePct,
+          worstUsedPct: Math.max(fablePct, allWorst ?? 0),
+          resetAt: isoFromEpochOrString(fableEntry?.resets_at) ?? allResetAt,
+        }
+      : claudeAll.ok
+        ? {
+            ok: true,
+            bucket: "claude_fable",
+            fiveHourUsedPct: claudeAll.fiveHourUsedPct,
+            weeklyUsedPct: claudeAll.weeklyUsedPct,
+            worstUsedPct: claudeAll.worstUsedPct,
+            resetAt: claudeAll.resetAt,
+          }
+        : {
+            ...claudeAll,
+            bucket: "claude_fable",
+          };
+
+  return { claude_all: claudeAll, claude_fable: claudeFable };
+}
+
+export async function probeClaudeQuota(
+  credPath = path.join(os.homedir(), ".claude", ".credentials.json"),
+  fetchImpl = fetch,
+) {
+  try {
+    const raw = await fs.readFile(credPath, "utf8");
+    const creds = JSON.parse(raw);
+    const token =
+      creds?.claudeAiOauth?.accessToken ?? creds?.oauthAccount?.accessToken ?? creds?.accessToken;
+    if (typeof token !== "string" || token.trim().length === 0) {
+      throw new Error("Claude OAuth access token missing");
+    }
+    const res = await fetchImpl("https://api.anthropic.com/api/oauth/usage", {
+      headers: {
+        Authorization: `Bearer ${token.trim()}`,
+        "anthropic-beta": "oauth-2025-04-20",
+      },
+      redirect: "error",
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!res.ok) {
+      await res.body?.cancel?.();
+      throw new Error(`Claude usage HTTP ${res.status}`);
+    }
+    const body = await res.json();
+    return parseClaudeUsageResponse(body);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return {
+      claude_all: {
+        ok: false,
+        bucket: "claude_all",
+        fiveHourUsedPct: null,
+        weeklyUsedPct: null,
+        worstUsedPct: null,
+        resetAt: null,
+        error: msg,
+      },
+      claude_fable: {
+        ok: false,
+        bucket: "claude_fable",
+        fiveHourUsedPct: null,
+        weeklyUsedPct: null,
+        worstUsedPct: null,
+        resetAt: null,
+        error: msg,
+      },
+    };
+  }
+}
+
+/**
+ * Detect recent failed runs within the reactive cooldown window that indicate provider quota exhaustion.
+ */
+export function detectReactiveQuotaFailures(runs, agentsById, nowMs = Date.now(), cooldownMs = 20 * 60_000) {
+  const flagged = new Map();
+  if (!Array.isArray(runs)) return flagged;
+
+  for (const run of runs) {
+    if (!run || (run.status !== "failed" && run.status !== "timed_out")) continue;
+    const ts = Date.parse(run.finishedAt ?? run.updatedAt ?? run.createdAt ?? "");
+    if (!Number.isFinite(ts) || nowMs - ts > cooldownMs) continue;
+
+    const code = String(run.errorCode ?? "");
+    const text = `${code} ${run.error ?? ""}`;
+    if (code !== "provider_quota" && code !== "agy_quota_exhausted" && !QUOTA_ERROR_RE.test(text)) {
+      continue;
+    }
+
+    const agent = agentsById.get(run.agentId);
+    const adapter = agent?.adapterType;
+    const model = String(agent?.adapterConfig?.model ?? "");
+
+    let bucket = null;
+    if (adapter === "agy_local") bucket = "gemini";
+    else if (adapter === "codex_local") bucket = "codex";
+    else if (adapter === "claude_local") bucket = /fable/i.test(model) ? "claude_fable" : "claude_all";
+
+    if (!bucket) continue;
+    const existing = flagged.get(bucket);
+    if (!existing || ts > existing.detectedAtMs) {
+      flagged.set(bucket, {
+        bucket,
+        detectedAtMs: ts,
+        cooldownUntil: new Date(ts + cooldownMs).toISOString(),
+        agentName: agent?.name ?? run.agentId,
+        errorCode: code || "quota_error",
+      });
+    }
+  }
+  return flagged;
+}
+
+/**
+ * Probe all three subscriptions concurrently and merge reactive run failure flags.
+ */
+export async function collectQuotaSnapshot({ commands, runs, agentsById, reactiveCooldownMin = 20 }) {
+  const [gemini, codex, claude] = await Promise.all([
+    probeGeminiQuota(commands.agy),
+    probeCodexQuota(),
+    probeClaudeQuota(),
+  ]);
+
+  const quotas = {
+    gemini,
+    codex,
+    claude_all: claude.claude_all,
+    claude_fable: claude.claude_fable,
+  };
+
+  const reactive = detectReactiveQuotaFailures(
+    runs,
+    agentsById,
+    Date.now(),
+    reactiveCooldownMin * 60_000,
+  );
+  for (const [bucket, info] of reactive.entries()) {
+    const q = quotas[bucket];
+    if (!q) continue;
+    q.reactiveExhausted = true;
+    q.reactiveInfo = info;
+    q.worstUsedPct = Math.max(q.worstUsedPct ?? 0, 100);
+    q.ok = true;
+  }
+
+  return quotas;
+}

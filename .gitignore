@@ -1,0 +1,4 @@
+node_modules/
+config/policy.json
+*.log
+.DS_Store
