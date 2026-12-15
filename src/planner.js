@@ -14,6 +14,8 @@ function bucketStatus(bucketName, quotas, thresholds, reactiveBuckets = null) {
     return "unknown";
   }
   if (q.worstUsedPct >= thresholds.hardPct) return "hard";
+  // Forecast: on track to hit the hard limit soon (before it resets).
+  if (q.forecast?.soon && thresholds.useForecast !== false) return "forecast";
   if (q.worstUsedPct >= thresholds.softPct) return "soft";
   if (q.worstUsedPct > thresholds.restorePct) return "elevated";
   return "healthy";
@@ -24,9 +26,15 @@ function evaluateProfile(profile, quotas, thresholds, reactiveBuckets) {
   let worstStatus = "healthy";
   let blockingBucket = null;
   let worstPct = null;
+  let forecastHit = false;
 
   for (const b of buckets) {
-    const status = bucketStatus(b, quotas, thresholds, reactiveBuckets);
+    let status = bucketStatus(b, quotas, thresholds, reactiveBuckets);
+    if (status === "forecast") {
+      forecastHit = true;
+      blockingBucket = blockingBucket ?? b;
+      status = "soft";
+    }
     const pct = quotas?.[b]?.worstUsedPct ?? null;
     if (typeof pct === "number" && (worstPct === null || pct > worstPct)) {
       worstPct = pct;
@@ -57,7 +65,9 @@ function evaluateProfile(profile, quotas, thresholds, reactiveBuckets) {
   return {
     hardBlocked: false,
     unknown: worstStatus === "unknown",
-    softBlocked: worstStatus === "soft" && profile.softShiftToPeer === true,
+    // Forecast pressure always prefers a healthy peer; plain soft pressure only where the profile opts in.
+    softBlocked: worstStatus === "soft" && (profile.softShiftToPeer === true || forecastHit),
+    forecastHit,
     elevated: worstStatus === "elevated" || worstStatus === "soft",
     status: worstStatus,
     bucket: blockingBucket,

@@ -156,6 +156,12 @@ Instead of writing a fallback chain for every agent, `policy.json` can hold one 
 
 The dashboard widget's **Models** tab shows the table, role groups, pending suggestions (with the agents each would change), rollout progress, the change history, AI run token usage, and the mode / trigger / off switches.
 
+## Usage forecasting
+
+**`"forecast"`** (default on): every check records each subscription's usage (`usageHistory` in the state file, 48 h kept, one sample per 5 min; cached Claude readings are recorded at the time they were read). The burn rate is a least-squares fit over the last 3 h. If a pool is on track to reach the hard limit within `leadHours` (default 2 h) **and before it resets**, it counts as soft pressure for every agent on it: they move to a healthy same-rank peer now, instead of failing at the limit later. Forecasting never forces a quality-rank downgrade; with no healthy peer the agent stays. Settings: `enabled`, `leadHours`, `windowHours`, `minSamples`, `minSpanMinutes`, `minRatePerHour`.
+
+Each quota card on the dashboard shows the projection ("At this rate: limit in 5h 10m", "no limit before reset", "Usage is flat") and a 24-hour sparkline with the limit as a dashed line.
+
 ## Load spreading and inbox alerts
 
 **`"balance"`** (default `{ "enabled": true, "maxShare": 0.6 }`): when an agent has to fail over within a quality rank, the router picks the peer whose subscription has the most usage left per hour before its reset ("use it or lose it"), discounted by how many agents already use that provider, and avoids providers already carrying `maxShare` of the managed agents. Agents already on a usable peer stay put (a switch resets the session), and returning to the peak model is unchanged. Set `enabled: false` for the fixed provider order.

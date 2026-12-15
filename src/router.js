@@ -7,6 +7,7 @@ import { buildCleanAdapterConfig, profileMatchesAgent, selectProfileForAgent } f
 import { signInExpiryWarning } from "./claude-gate.js";
 import { collectQuotaSnapshotWithState } from "./probes.js";
 import { catalogSettings, expandPolicy, isCatalogPolicy } from "./catalog.js";
+import { attachForecasts, forecastSettings, recordUsageSamples, sparkline } from "./forecast.js";
 import {
   acceptEnrolled,
   analyzeOnce,
@@ -170,7 +171,11 @@ async function reconcileUnlocked({
     // Dry runs preview with the saved Claude reading so they never spend a probe.
     allowClaudeProbe: !dryRun,
   });
-  const quotas = snapshot.quotas;
+  // Forecast: add this check's readings to the history and project each pool.
+  const forecastCfg = forecastSettings(rawPolicy);
+  const nowMs = Date.now();
+  const usageHistory = recordUsageSamples(prevState.usageHistory, snapshot.quotas, nowMs, forecastCfg);
+  const quotas = attachForecasts(snapshot.quotas, usageHistory, policy.thresholds, nowMs, forecastCfg);
   const claudeProbe = snapshot.claudeProbe;
   if (!dryRun && snapshot.claudeProbed) {
     if (claudeProbe?.tokenRenewedAt === claudeProbe?.lastAttemptAt) {
@@ -341,6 +346,7 @@ async function reconcileUnlocked({
         claudeProbe,
         catalog,
         authAlerts,
+        usageHistory,
         agentProfiles: nextAgentProfiles,
         history: nextHistory.slice(-50),
       },
@@ -372,8 +378,9 @@ export async function inspectStatus({
     claudeProbeState: savedState?.claudeProbe ?? null,
     allowClaudeProbe: false,
   });
+  const withForecast = attachForecasts(quotas, savedState?.usageHistory, policy.thresholds, Date.now(), forecastSettings(rawPolicy));
 
-  return { policy, quotas, agentsById, savedState };
+  return { policy, quotas: withForecast, agentsById, savedState };
 }
 
 const QUOTA_BUCKET_LABELS = [
@@ -452,6 +459,8 @@ export function buildDashboardSnapshot({
       reactiveExhausted: Boolean(q?.reactiveExhausted),
       reactiveAgent: q?.reactiveInfo?.agentName ?? null,
       reactiveKind: q?.reactiveInfo?.kind ?? null,
+      forecast: q?.forecast ?? null,
+      history: sparkline(savedState?.usageHistory?.[key]),
       reactiveCode: q?.reactiveInfo?.errorCode ?? null,
       error: q?.error ?? (q ? null : "Unavailable"),
     };

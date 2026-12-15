@@ -256,8 +256,38 @@ function WindowRow({ w, thresholds, now }) {
   );
 }
 
+function Sparkline({ points, tone }) {
+  if (!Array.isArray(points) || points.length < 2) return null;
+  const w = 120;
+  const hgt = 22;
+  const t0 = points[0][0];
+  const t1 = points.at(-1)[0];
+  const span = Math.max(1, t1 - t0);
+  const d = points
+    .map(([t, p], i) => `${i === 0 ? "M" : "L"}${(((t - t0) / span) * w).toFixed(1)},${(hgt - (Math.max(0, Math.min(100, p)) / 100) * hgt).toFixed(1)}`)
+    .join(" ");
+  return h(
+    "svg",
+    { width: w, height: hgt, viewBox: `0 0 ${w} ${hgt}`, style: { display: "block", overflow: "visible" }, "aria-label": "usage over the last 24 hours" },
+    h("line", { x1: 0, x2: w, y1: hgt * (1 - 0.93), y2: hgt * (1 - 0.93), stroke: TONES.error.border, strokeDasharray: "2 3", strokeWidth: 1 }),
+    h("path", { d, fill: "none", stroke: TONES[tone]?.fg ?? MUTED, strokeWidth: 1.5, strokeLinejoin: "round" }),
+  );
+}
+
+function forecastLine(f, now) {
+  if (!f) return null;
+  if (f.soon) {
+    return { tone: "warn", text: `At this rate it hits the limit ${formatIn(f.hitsHardAt, now)}; agents are moving to peers now` };
+  }
+  if (f.hitsHardAt && f.beforeReset) return `At this rate: limit ${formatIn(f.hitsHardAt, now)} (+${f.ratePerHour.toFixed(1)}%/h)`;
+  if (f.ratePerHour >= 0.2) return `At this rate: no limit before reset (+${f.ratePerHour.toFixed(1)}%/h)`;
+  return "Usage is flat";
+}
+
 function quotaFooterLines(q, claudeProbe, now) {
   const lines = [];
+  const fl = forecastLine(q.forecast, now);
+  if (fl) lines.push(fl);
   const d = q.details || {};
   if (q.key === "gemini" && Array.isArray(d.pools)) {
     for (const pool of d.pools) {
@@ -359,6 +389,13 @@ function QuotaCard({ q, thresholds, claudeProbe, now }) {
         ? h("div", { style: { display: "grid", gap: "5px" } }, windows.map((w) => h(WindowRow, { key: w.key, w, thresholds, now })))
         : h(Muted, null, "No usage windows reported")
       : h(Muted, { style: { color: TONES.error.fg } }, q.error || "Usage check failed"),
+    q.ok && Array.isArray(q.history) && q.history.length > 1 &&
+      h(
+        "div",
+        { style: { display: "flex", alignItems: "center", gap: "8px" }, title: "Usage over the last 24 hours (dashed line: limit)" },
+        h(Sparkline, { points: q.history, tone: q.forecast?.soon ? "warn" : tone }),
+        h("span", { style: { fontSize: "11px", color: MUTED } }, "last 24 h"),
+      ),
     footer.length > 0 &&
       h(
         "div",
