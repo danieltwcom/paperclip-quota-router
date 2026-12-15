@@ -99,6 +99,21 @@ test("hard rules: last model of a group, pins, protected models and smoke tests"
   assert.deepEqual(validateModelTable(policy, added, { smoke: { "codex:gpt-6.4-astra": { ok: true } } }), []);
 });
 
+test("keepOnModel: suggestions can't move a kept agent off its model or retire that model", () => {
+  const policy = catalogPolicy();
+  const fableAgent = policy.agents.find((a) => buildChain({ agent: a, roleGroups: policy.roleGroups, models: policy.models })[0].model.startsWith("claude-"));
+  const model = buildChain({ agent: fableAgent, roleGroups: policy.roleGroups, models: policy.models })[0].model;
+  policy.catalog.keepOnModel = { [model]: [fableAgent.id] };
+  assert.deepEqual(validateModelTable(policy, policy.models), []);
+  const retired = policy.models.map((m) => (m.id === model ? { ...m, status: "retired" } : m));
+  const errs = validateModelTable(policy, retired);
+  assert.ok(errs.some((e) => /must stay on/.test(e)));
+  assert.ok(errs.some((e) => /protected/.test(e)));
+  const group = fableAgent.roleGroup;
+  const reordered = applyGroupChanges(policy.roleGroups, [{ op: "set_group_order", group, rank: 1, providers: ["codex", "claude", "gemini"] }]);
+  assert.ok(validateModelTable(policy, policy.models, { roleGroups: reordered }).some((e) => /must stay on/.test(e)));
+});
+
 test("fallback-strategy changes reorder a group's providers and always need approval", () => {
   const policy = catalogPolicy();
   const group = Object.keys(policy.roleGroups).find((g) => policy.roleGroups[g].ranks["2"]?.length === 3);

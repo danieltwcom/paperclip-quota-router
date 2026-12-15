@@ -32,6 +32,10 @@ export const DEFAULT_CATALOG_SETTINGS = {
   advisor: { provider: "codex", model: "gpt-6-luna", timeoutSec: 240, trigger: "new_models", everyHours: 24 },
   smokeTest: { timeoutSec: 180, maxAgeHours: 72 },
   protectedModels: [],
+  // { "<model id>": ["<agent id>", ...] }: suggestions may never move these agents'
+  // first-choice model off it, nor retire, hold or re-rank it. Usage-limit failover
+  // still works as normal.
+  keepOnModel: {},
   rollout: {
     canaryRuns: 3,
     canaryMaxHours: 24,
@@ -51,6 +55,7 @@ export function catalogSettings(policy) {
     smokeTest: { ...DEFAULT_CATALOG_SETTINGS.smokeTest, ...(c.smokeTest ?? {}) },
     rollout: { ...DEFAULT_CATALOG_SETTINGS.rollout, ...(c.rollout ?? {}) },
     protectedModels: Array.isArray(c.protectedModels) ? c.protectedModels : [],
+    keepOnModel: c.keepOnModel && typeof c.keepOnModel === "object" ? c.keepOnModel : {},
   };
 }
 
@@ -243,7 +248,20 @@ export function validateModelTable(
     }
   }
   const oldByKey = new Map((oldModels ?? []).map((m) => [modelKey(m), m]));
-  for (const id of settings.protectedModels) {
+  for (const [modelId, agentIds] of Object.entries(settings.keepOnModel)) {
+    for (const agentId of agentIds ?? []) {
+      const agent = (policy.agents ?? []).find((a) => a.id === agentId);
+      if (!agent || agent.explicitProfiles) continue;
+      let first = null;
+      try {
+        first = buildChain({ agent, roleGroups, models: newModels })[0]?.model ?? null;
+      } catch {
+        first = null;
+      }
+      if (first !== modelId) errors.push(`${agent.name} must stay on ${modelId} (keepOnModel), but would move to ${first ?? "nothing"}`);
+    }
+  }
+  for (const id of [...settings.protectedModels, ...Object.keys(settings.keepOnModel)]) {
     const before = (oldModels ?? []).find((m) => m.id === id);
     const after = newModels.find((m) => m.id === id);
     if (before && (!after || after.status !== before.status || Number(after.rank) !== Number(before.rank))) {

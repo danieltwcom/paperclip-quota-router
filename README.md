@@ -143,6 +143,7 @@ Instead of writing a fallback chain for every agent, `policy.json` can hold one 
 | `advisor.trigger` | `"new_models"` | When AI analysis runs: `manual` (dashboard button only), `new_models`, or `schedule` (every `advisor.everyHours`) |
 | `advisor.model` | `gpt-6-luna` | Cheap model run through `codex exec`; tokens per run are recorded and shown |
 | `protectedModels` | `[]` | Models suggestions may never retire, hold or re-rank |
+| `keepOnModel` | `{}` | `{ "claude-fable-5-2": ["<agent id>"] }`: suggestions may never move these agents' first choice off that model (usage-limit failover still applies) |
 | `rollout` | canary 3 runs / 24 h, 3 switches per check, rollback after 2 failures in 5 runs | Rollout guardrails |
 
 ### Guardrails
