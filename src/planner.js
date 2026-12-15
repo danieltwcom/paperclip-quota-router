@@ -66,7 +66,7 @@ function evaluateProfile(profile, quotas, thresholds, reactiveBuckets) {
     hardBlocked: false,
     unknown: worstStatus === "unknown",
     // Forecast pressure always prefers a healthy peer; plain soft pressure only where the profile opts in.
-    softBlocked: worstStatus === "soft" && (profile.softShiftToPeer === true || forecastHit),
+    softBlocked: !thresholds.ignoreSoft && worstStatus === "soft" && (profile.softShiftToPeer === true || forecastHit),
     forecastHit,
     elevated: worstStatus === "elevated" || worstStatus === "soft",
     status: worstStatus,
@@ -138,6 +138,35 @@ export function needsConfigHygiene(agent, profile, commands, cwd) {
  *    is hard-blocked (>= hardPct / reactive) or unknown.
  * 5. Enforces restorePct hysteresis so promotions don't flap in the 71..92% band.
  */
+export const PRIORITY_TIERS = ["critical", "standard", "flexible"];
+export const DEFAULT_PRIORITIES = {
+  // Keep the peak model under soft and forecast pressure; leave only at the hard limit.
+  critical: { ignoreSoft: true, useForecast: false },
+  standard: {},
+  // Give way early: treat a pool as full at 80% (moving to a peer, or down a rank).
+  flexible: { hardPct: 80, softPct: 70, restorePct: 60 },
+};
+
+/** Thresholds for one agent's priority tier. */
+export function tierThresholds(base, tier = "standard", priorities = {}) {
+  const cfg = { ...DEFAULT_PRIORITIES[tier], ...(priorities?.[tier] ?? {}) };
+  const t = { ...base };
+  if (tier === "flexible") {
+    t.hardPct = Math.min(base.hardPct, cfg.hardPct ?? base.hardPct);
+    t.softPct = Math.min(base.softPct, cfg.softPct ?? base.softPct, t.hardPct - 1);
+    t.restorePct = Math.min(base.restorePct, cfg.restorePct ?? base.restorePct, t.softPct - 1);
+  }
+  if (cfg.ignoreSoft) t.ignoreSoft = true;
+  if (cfg.useForecast === false) t.useForecast = false;
+  return t;
+}
+
+/** An agent's tier: its own setting, else its role group's, else standard. */
+export function agentTier(agentPolicy, roleGroups = {}) {
+  const t = agentPolicy?.priority ?? roleGroups?.[agentPolicy?.roleGroup]?.priority ?? "standard";
+  return PRIORITY_TIERS.includes(t) ? t : "standard";
+}
+
 /**
  * Usage left per hour until the next reset, for a profile (the tightest of its
  * buckets). High when a subscription has plenty left and resets soon

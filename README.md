@@ -162,6 +162,18 @@ The dashboard widget's **Models** tab shows the table, role groups, pending sugg
 
 Each quota card on the dashboard shows the projection ("At this rate: limit in 5h 10m", "no limit before reset", "Usage is flat") and a 24-hour sparkline with the limit as a dashed line.
 
+## Priority tiers
+
+Each agent is **critical**, **standard** (default) or **flexible**. Set it per agent with `"priority"` in `policy.json`, for a whole role group with `roleGroups.<group>.priority`, or from the dashboard (Quota Router card → **All agents** → the tier dropdown; it saves to `policy.json`).
+
+| Tier | Behaviour |
+|---|---|
+| critical | Keeps its best model under soft and forecast pressure; leaves only at the hard limit (93%). Placed first, so it gets the best peer when several agents fail over at once. |
+| standard | Normal routing. |
+| flexible | Treats a pool as full at 80% (soft 70%, returns below 60%), so it moves to a peer or a cheaper model first and leaves headroom for critical roles. |
+
+Override the numbers with `"priorities": { "flexible": { "hardPct": 85, "softPct": 75, "restorePct": 65 } }`. With no tiers set, routing is unchanged.
+
 ## Load spreading and inbox alerts
 
 **`"balance"`** (default `{ "enabled": true, "maxShare": 0.6 }`): when an agent has to fail over within a quality rank, the router picks the peer whose subscription has the most usage left per hour before its reset ("use it or lose it"), discounted by how many agents already use that provider, and avoids providers already carrying `maxShare` of the managed agents. Agents already on a usable peer stay put (a switch resets the session), and returning to the peak model is unchanged. Set `enabled: false` for the fixed provider order.
