@@ -348,59 +348,119 @@ export function parseRetryAfterSec(value, nowMs = Date.now()) {
   return Math.max(0, Math.ceil((at - nowMs) / 1000));
 }
 
-export async function probeClaudeQuota(
-  credPath = path.join(os.homedir(), ".claude", ".credentials.json"),
-  fetchImpl = fetch,
-) {
+export const CLAUDE_CREDENTIALS_PATH = path.join(os.homedir(), ".claude", ".credentials.json");
+/** Renew the access token this long before it expires. */
+export const CLAUDE_TOKEN_RENEW_MARGIN_MS = 5 * 60_000;
+
+/** Read the Claude Code OAuth credentials file (token + expiry times). */
+export async function readClaudeCredentials(credPath = CLAUDE_CREDENTIALS_PATH) {
+  const creds = JSON.parse(await fs.readFile(credPath, "utf8"));
+  const oauth = creds?.claudeAiOauth ?? creds?.oauthAccount ?? creds ?? {};
+  const token = oauth.accessToken ?? creds?.accessToken;
+  return {
+    token: typeof token === "string" && token.trim() ? token.trim() : null,
+    expiresAtMs: num(oauth.expiresAt),
+    refreshTokenExpiresAtMs: num(oauth.refreshTokenExpiresAt),
+  };
+}
+
+/**
+ * Ask Claude Code to renew its own OAuth token. `claude auth status` refreshes an
+ * expired access token as a side effect and uses no model quota. The router never
+ * refreshes the token itself, so Claude Code's refresh-token rotation is not disturbed.
+ */
+export async function renewClaudeToken(claudeCommand, runImpl = execFileAsync) {
+  if (!claudeCommand) return { ok: false, error: "no Claude CLI path configured (policy.commands.claude)" };
   try {
-    const raw = await fs.readFile(credPath, "utf8");
-    const creds = JSON.parse(raw);
-    const token =
-      creds?.claudeAiOauth?.accessToken ?? creds?.oauthAccount?.accessToken ?? creds?.accessToken;
-    if (typeof token !== "string" || token.trim().length === 0) {
-      throw new Error("Claude OAuth access token missing");
-    }
-    const res = await fetchImpl("https://api.anthropic.com/api/oauth/usage", {
+    await runImpl(claudeCommand, ["auth", "status"], { timeout: 60_000, windowsHide: true });
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+function claudeProbeFailure(err, extra = {}) {
+  const msg = err instanceof Error ? err.message : String(err);
+  const bad = { ok: false, fiveHourUsedPct: null, weeklyUsedPct: null, worstUsedPct: null, resetAt: null, error: msg };
+  return {
+    httpStatus: typeof err?.httpStatus === "number" ? err.httpStatus : null,
+    retryAfterSec: typeof err?.retryAfterSec === "number" ? err.retryAfterSec : null,
+    ...extra,
+    claude_all: { ...bad, bucket: "claude_all" },
+    claude_fable: { ...bad, bucket: "claude_fable" },
+  };
+}
+
+/**
+ * Probe Anthropic `api/oauth/usage`.
+ * - If the access token is expired (or within 5 min of it), renew it via
+ *   `claude auth status` first.
+ * - On HTTP 401, renew once and retry once.
+ * The result carries `tokenRenewed`, `renewError` and `refreshTokenExpiresAt`.
+ */
+export async function probeClaudeQuota({
+  credPath = CLAUDE_CREDENTIALS_PATH,
+  fetchImpl = fetch,
+  claudeCommand = null,
+  renew = (cmd) => renewClaudeToken(cmd),
+  nowMs = Date.now(),
+} = {}) {
+  let tokenRenewed = false;
+  let renewAttempted = false;
+  let renewError = null;
+  let creds = null;
+
+  const doRenew = async () => {
+    renewAttempted = true;
+    const r = await renew(claudeCommand);
+    tokenRenewed = tokenRenewed || r.ok;
+    if (!r.ok) renewError = r.error ?? "Claude token renewal failed";
+    creds = await readClaudeCredentials(credPath);
+    return r.ok;
+  };
+  const meta = () => ({
+    tokenRenewed,
+    renewError,
+    refreshTokenExpiresAt: creds?.refreshTokenExpiresAtMs
+      ? new Date(creds.refreshTokenExpiresAtMs).toISOString()
+      : null,
+  });
+  const callUsage = () =>
+    fetchImpl("https://api.anthropic.com/api/oauth/usage", {
       headers: {
-        Authorization: `Bearer ${token.trim()}`,
+        Authorization: `Bearer ${creds.token}`,
         "anthropic-beta": "oauth-2025-04-20",
       },
       redirect: "error",
       signal: AbortSignal.timeout(15_000),
     });
+
+  try {
+    creds = await readClaudeCredentials(credPath);
+    const expiringSoon =
+      creds.expiresAtMs !== null && nowMs >= creds.expiresAtMs - CLAUDE_TOKEN_RENEW_MARGIN_MS;
+    if ((!creds.token || expiringSoon) && claudeCommand) {
+      await doRenew();
+    }
+    if (!creds.token) throw new Error("Claude OAuth access token missing");
+
+    let res = await callUsage();
+    if (res.status === 401 && claudeCommand && !renewAttempted) {
+      await res.body?.cancel?.();
+      if (await doRenew()) res = await callUsage();
+    }
     if (!res.ok) {
       await res.body?.cancel?.();
-      const err = new Error(`Claude usage HTTP ${res.status}`);
+      const suffix = res.status === 401 && renewError ? ` (token renewal failed: ${renewError})` : "";
+      const err = new Error(`Claude usage HTTP ${res.status}${suffix}`);
       err.httpStatus = res.status;
       err.retryAfterSec = parseRetryAfterSec(res.headers?.get?.("retry-after"));
       throw err;
     }
     const body = await res.json();
-    return parseClaudeUsageResponse(body);
+    return { ...meta(), ...parseClaudeUsageResponse(body) };
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    return {
-      httpStatus: typeof err?.httpStatus === "number" ? err.httpStatus : null,
-      retryAfterSec: typeof err?.retryAfterSec === "number" ? err.retryAfterSec : null,
-      claude_all: {
-        ok: false,
-        bucket: "claude_all",
-        fiveHourUsedPct: null,
-        weeklyUsedPct: null,
-        worstUsedPct: null,
-        resetAt: null,
-        error: msg,
-      },
-      claude_fable: {
-        ok: false,
-        bucket: "claude_fable",
-        fiveHourUsedPct: null,
-        weeklyUsedPct: null,
-        worstUsedPct: null,
-        resetAt: null,
-        error: msg,
-      },
-    };
+    return claudeProbeFailure(err, meta());
   }
 }
 
@@ -475,7 +535,7 @@ export async function collectQuotaSnapshotWithState({
     probeCodex(),
     resolveClaudeQuotas({
       state: claudeProbeState,
-      probe: () => probeClaude(),
+      probe: () => probeClaude({ claudeCommand: commands?.claude ?? null, nowMs }),
       nowMs,
       allowProbe: allowClaudeProbe,
     }),
