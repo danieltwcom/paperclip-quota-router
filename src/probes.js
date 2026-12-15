@@ -585,6 +585,77 @@ export async function probeClaudeQuota({
 /**
  * Detect recent failed runs within the reactive cooldown window that indicate provider quota exhaustion.
  */
+/**
+ * Login / credential failures that make a whole provider unusable until fixed
+ * (e.g. Codex refresh-token rotation, Windows auth.json symlink EPERM).
+ */
+export const AUTH_ERROR_CODES = new Set([
+  "refresh_token_invalidated",
+  "authentication_required",
+  "auth_required",
+  "claude_auth_required",
+  "agy_auth_required",
+  "codex_auth_required",
+]);
+export const AUTH_ERROR_RE =
+  /refresh token (?:was already used|could not be refreshed|invalid)|EPERM[^\n]*auth\.json|not (?:logged|signed) in|please (?:log|sign) in again|invalid_grant/i;
+/** Auth failures needed within the cooldown window before a provider is treated as down. */
+export const AUTH_FAILURES_TO_FLAG = 2;
+
+export function isAuthFailure(run) {
+  const code = String(run?.errorCode ?? "");
+  return AUTH_ERROR_CODES.has(code) || AUTH_ERROR_RE.test(`${code} ${run?.error ?? ""}`);
+}
+
+function bucketsForAgent(agent) {
+  const adapter = agent?.adapterType;
+  const model = String(agent?.adapterConfig?.model ?? "");
+  if (adapter === "agy_local") return { quota: "gemini", login: ["gemini"] };
+  if (adapter === "codex_local") return { quota: "codex", login: ["codex"] };
+  // One Claude login serves both Claude buckets.
+  if (adapter === "claude_local") return { quota: /fable/i.test(model) ? "claude_fable" : "claude_all", login: ["claude_all", "claude_fable"] };
+  return { quota: null, login: [] };
+}
+
+/**
+ * Recent login failures per bucket. A provider is flagged after
+ * AUTH_FAILURES_TO_FLAG failures inside the cooldown window, so one transient
+ * hiccup does not move agents.
+ */
+export function detectReactiveAuthFailures(runs, agentsById, nowMs = Date.now(), cooldownMs = 20 * 60_000) {
+  const counts = new Map();
+  for (const run of runs ?? []) {
+    if (!run || (run.status !== "failed" && run.status !== "timed_out") || !isAuthFailure(run)) continue;
+    const ts = Date.parse(run.finishedAt ?? run.updatedAt ?? run.createdAt ?? "");
+    if (!Number.isFinite(ts) || nowMs - ts > cooldownMs) continue;
+    const agent = agentsById.get(run.agentId);
+    for (const bucket of bucketsForAgent(agent).login) {
+      const entry = counts.get(bucket) ?? { bucket, count: 0, detectedAtMs: 0, agentName: null, errorCode: null };
+      entry.count += 1;
+      if (ts > entry.detectedAtMs) {
+        entry.detectedAtMs = ts;
+        entry.agentName = agent?.name ?? run.agentId;
+        entry.errorCode = String(run.errorCode || "auth_error");
+      }
+      counts.set(bucket, entry);
+    }
+  }
+  const flagged = new Map();
+  for (const e of counts.values()) {
+    if (e.count < AUTH_FAILURES_TO_FLAG) continue;
+    flagged.set(e.bucket, {
+      bucket: e.bucket,
+      kind: "auth",
+      count: e.count,
+      detectedAtMs: e.detectedAtMs,
+      cooldownUntil: new Date(e.detectedAtMs + cooldownMs).toISOString(),
+      agentName: e.agentName,
+      errorCode: e.errorCode,
+    });
+  }
+  return flagged;
+}
+
 export function detectReactiveQuotaFailures(runs, agentsById, nowMs = Date.now(), cooldownMs = 20 * 60_000) {
   const flagged = new Map();
   if (!Array.isArray(runs)) return flagged;
@@ -599,15 +670,10 @@ export function detectReactiveQuotaFailures(runs, agentsById, nowMs = Date.now()
     if (code !== "provider_quota" && code !== "agy_quota_exhausted" && !QUOTA_ERROR_RE.test(text)) {
       continue;
     }
+    if (isAuthFailure(run)) continue;
 
     const agent = agentsById.get(run.agentId);
-    const adapter = agent?.adapterType;
-    const model = String(agent?.adapterConfig?.model ?? "");
-
-    let bucket = null;
-    if (adapter === "agy_local") bucket = "gemini";
-    else if (adapter === "codex_local") bucket = "codex";
-    else if (adapter === "claude_local") bucket = /fable/i.test(model) ? "claude_fable" : "claude_all";
+    const bucket = bucketsForAgent(agent).quota;
 
     if (!bucket) continue;
     const existing = flagged.get(bucket);
@@ -618,6 +684,7 @@ export function detectReactiveQuotaFailures(runs, agentsById, nowMs = Date.now()
         cooldownUntil: new Date(ts + cooldownMs).toISOString(),
         agentName: agent?.name ?? run.agentId,
         errorCode: code || "quota_error",
+        kind: "quota",
       });
     }
   }
@@ -673,6 +740,9 @@ export async function collectQuotaSnapshotWithState({
     nowMs,
     reactiveCooldownMin * 60_000,
   );
+  for (const [bucket, info] of detectReactiveAuthFailures(runs, agentsById, nowMs, reactiveCooldownMin * 60_000)) {
+    if (!reactive.has(bucket)) reactive.set(bucket, info);
+  }
   for (const [bucket, info] of reactive.entries()) {
     const q = quotas[bucket];
     if (!q) continue;

@@ -84,14 +84,40 @@ export async function loadState(statePath = DEFAULT_STATE_PATH) {
   }
 }
 
+/**
+ * Write state atomically (temp file + rename) so a crash mid-write can never
+ * leave a half-written file. Windows can briefly refuse the rename while another
+ * process (antivirus, a reader) has the file open, so retry a few times.
+ */
 export async function saveState(state, statePath = DEFAULT_STATE_PATH) {
   await fs.mkdir(path.dirname(statePath), { recursive: true });
-  await fs.writeFile(statePath, JSON.stringify(state, null, 2), "utf8");
+  const tmp = `${statePath}.${process.pid}.tmp`;
+  await fs.writeFile(tmp, JSON.stringify(state, null, 2), "utf8");
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await fs.rename(tmp, statePath);
+      return;
+    } catch (err) {
+      if (attempt >= 4 || !["EPERM", "EBUSY", "EACCES"].includes(err?.code)) {
+        await fs.rm(tmp, { force: true }).catch(() => {});
+        throw err;
+      }
+      await new Promise((r) => setTimeout(r, 50 * (attempt + 1)));
+    }
+  }
 }
 
 export async function appendLog(line, logPath = DEFAULT_LOG_PATH) {
   await fs.mkdir(path.dirname(logPath), { recursive: true });
   await fs.appendFile(logPath, `${new Date().toISOString()} ${line}\n`, "utf8");
+}
+
+/** True when the agent would move to a different adapter or model (not just tidied settings). */
+export function isModelChange(currentAgent, targetProfile) {
+  return (
+    currentAgent?.adapterType !== targetProfile?.adapterType ||
+    (currentAgent?.adapterConfig?.model ?? null) !== (targetProfile?.model ?? null)
+  );
 }
 
 function redactQuotaError(q) {
@@ -158,6 +184,19 @@ async function reconcileUnlocked({
       await appendLog(`CLAUDE PROBE ${claudeProbe.lastError}${backoff}`, logPath);
     }
   }
+  // Log each new login-failure detection once (the dashboard shows it while it lasts).
+  const authAlerts = { ...(prevState.authAlerts ?? {}) };
+  if (!dryRun) {
+    for (const [bucket, q] of Object.entries(quotas)) {
+      const info = q?.reactiveInfo;
+      if (info?.kind !== "auth" || authAlerts[bucket] === info.detectedAtMs) continue;
+      authAlerts[bucket] = info.detectedAtMs;
+      await appendLog(
+        `AUTH ${bucket}: login failing (${info.count} failures, last ${info.errorCode} on ${info.agentName}); moving agents to peers until ${info.cooldownUntil}`,
+        logPath,
+      );
+    }
+  }
   const signInWarning = dryRun ? null : signInExpiryWarning(claudeProbe);
   if (signInWarning) {
     await appendLog(signInWarning, logPath);
@@ -222,6 +261,14 @@ async function reconcileUnlocked({
         await resetAgentSession(policy.paperclipBaseUrl, agentPolicy.id);
       }
 
+      const modelChanged = isModelChange(currentAgent, decision.targetProfile);
+      if (!modelChanged) {
+        // Same adapter and model: only settings were tidied. Not a switch.
+        await appendLog(
+          `CONFIG ${agentPolicy.name}: settings tidied on ${decision.targetProfile.adapterType}/${decision.targetProfile.model} (model unchanged)`,
+          logPath,
+        );
+      } else {
       nextHistory.push({
         at: new Date().toISOString(),
         agentId: agentPolicy.id,
@@ -238,7 +285,9 @@ async function reconcileUnlocked({
         `SWITCH ${agentPolicy.name}: ${currentAgent.adapterType}/${currentAgent.adapterConfig?.model} -> ${decision.targetProfile.adapterType}/${decision.targetProfile.model} (${decision.reason})`,
         logPath,
       );
-    } else if (decision.deferred && !dryRun) {
+      }
+    } else if (decision.deferred && !dryRun && !prevState.agentProfiles?.[agentPolicy.id]?.deferred) {
+      // Log a deferral once, not on every check while the agent keeps running.
       await appendLog(
         `DEFER ${agentPolicy.name} (running): desired ${decision.targetProfile.adapterType}/${decision.targetProfile.model} (${decision.reason})`,
         logPath,
@@ -275,6 +324,7 @@ async function reconcileUnlocked({
         quotas: cleanQuotas,
         claudeProbe,
         catalog,
+        authAlerts,
         agentProfiles: nextAgentProfiles,
         history: nextHistory.slice(-50),
       },
@@ -385,6 +435,8 @@ export function buildDashboardSnapshot({
       planType: q?.planType ?? null,
       reactiveExhausted: Boolean(q?.reactiveExhausted),
       reactiveAgent: q?.reactiveInfo?.agentName ?? null,
+      reactiveKind: q?.reactiveInfo?.kind ?? null,
+      reactiveCode: q?.reactiveInfo?.errorCode ?? null,
       error: q?.error ?? (q ? null : "Unavailable"),
     };
   });
@@ -513,6 +565,7 @@ export function buildDashboardSnapshot({
     ok: true,
     lastCheckedAt: meta?.lastCheckedAt ?? savedState?.lastCheckedAt ?? null,
     reconciling: Boolean(meta?.reconciling),
+    codeStale: Boolean(meta?.codeStale),
     policyPath,
     pollIntervalSec: policy?.pollIntervalSec ?? 180,
     thresholds: policy?.thresholds ?? {
