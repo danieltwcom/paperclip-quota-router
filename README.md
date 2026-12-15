@@ -156,6 +156,23 @@ Instead of writing a fallback chain for every agent, `policy.json` can hold one 
 
 The dashboard widget's **Models** tab shows the table, role groups, pending suggestions (with the agents each would change), rollout progress, the change history, AI run token usage, and the mode / trigger / off switches.
 
+## Load spreading and inbox alerts
+
+**`"balance"`** (default `{ "enabled": true, "maxShare": 0.6 }`): when an agent has to fail over within a quality rank, the router picks the peer whose subscription has the most usage left per hour before its reset ("use it or lose it"), discounted by how many agents already use that provider, and avoids providers already carrying `maxShare` of the managed agents. Agents already on a usable peer stay put (a switch resets the session), and returning to the peak model is unchanged. Set `enabled: false` for the fixed provider order.
+
+**`"alerts"`** (default `{ "enabled": true }`): router problems become Paperclip tasks in your Inbox, assigned to a person (the company's default responsible user, or `assigneeUserId`), never to an agent:
+
+| Alert | Opens when | Closes |
+|---|---|---|
+| Login failing (per provider) | 2+ login failures in 20 min | automatically when runs stop failing |
+| Agents with no model left | every model in an agent's chain is blocked | automatically after a reset |
+| Model suggestions waiting | suggestions pending approval | automatically when none are waiting |
+| Claude sign-in expiring | within 7 days (`signInWarnDays`) | automatically after `claude auth login` |
+| Claude usage unreadable | no reading for 3 h (`claudeUnreadableHours`) | automatically on the next good reading |
+| Change rolled back / agent auto-added | the event happens | when you close it |
+
+A condition task you close yourself stays closed for 24 hours. The plugin needs the `issues.read/create/update` and `issue.comments.create` permissions; Paperclip asks you to approve them once after upgrading.
+
 ## Policy Configuration Reference
 
 Each agent in `config/policy.json` defines an ordered `profiles` list with explicit `qualityRank` tiers:

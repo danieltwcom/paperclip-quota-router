@@ -203,6 +203,17 @@ async function reconcileUnlocked({
     claudeProbe.signInWarnedAt = new Date().toISOString();
   }
 
+  // Load spreading (policy.balance): count agents per adapter; updated as agents switch.
+  const balanceCfg = { enabled: true, maxShare: 0.6, ...(rawPolicy.balance ?? {}) };
+  const loads = new Map();
+  for (const ap of policy.agents) {
+    const a = agentsById.get(ap.id);
+    if (a?.adapterType) loads.set(a.adapterType, (loads.get(a.adapterType) ?? 0) + 1);
+  }
+  const balance = balanceCfg.enabled
+    ? { enabled: true, loads, total: policy.agents.length, maxShare: balanceCfg.maxShare, nowMs: Date.now() }
+    : null;
+
   const decisions = [];
   const nextAgentProfiles = { ...(prevState.agentProfiles || {}) };
   const nextHistory = Array.isArray(prevState.history) ? [...prevState.history] : [];
@@ -229,7 +240,12 @@ async function reconcileUnlocked({
       previousState: prevState.agentProfiles?.[agentPolicy.id] ?? null,
       commands: policy.commands,
       cwd: policy.cwd,
+      balance,
     });
+    if (decision.changed && !decision.deferred && currentAgent.adapterType !== decision.targetProfile.adapterType) {
+      loads.set(currentAgent.adapterType, Math.max(0, (loads.get(currentAgent.adapterType) ?? 1) - 1));
+      loads.set(decision.targetProfile.adapterType, (loads.get(decision.targetProfile.adapterType) ?? 0) + 1);
+    }
 
     if (decision.changed && !decision.deferred && !dryRun) {
       const nextCfg = buildCleanAdapterConfig({
@@ -577,6 +593,8 @@ export function buildDashboardSnapshot({
     lastRunSummary: meta?.lastRunSummary ?? null,
     quotas: quotaRows,
     claudeProbe: claudeProbeStatus(savedState?.claudeProbe),
+    balance: { enabled: true, maxShare: 0.6, ...(policy?.balance ?? {}) },
+    alertsEnabled: policy?.alerts?.enabled !== false,
     catalog: buildCatalogView(policy, savedState?.catalog),
     unmanaged,
     agents: agentRows,
