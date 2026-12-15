@@ -4,6 +4,7 @@ import path from "node:path";
 
 import { fetchAgents, fetchRecentRuns, patchAgent, resetAgentSession } from "./paperclip.js";
 import { buildCleanAdapterConfig, profileMatchesAgent, selectProfileForAgent } from "./planner.js";
+import { signInExpiryWarning } from "./claude-gate.js";
 import { collectQuotaSnapshotWithState } from "./probes.js";
 
 export const DEFAULT_POLICY_PATH = path.resolve(import.meta.dirname, "..", "config", "policy.json");
@@ -82,9 +83,22 @@ export async function runReconcileOnce({
   });
   const quotas = snapshot.quotas;
   const claudeProbe = snapshot.claudeProbe;
-  if (!dryRun && snapshot.claudeProbed && claudeProbe?.lastError) {
-    const backoff = claudeProbe.backoffUntil ? `; backing off until ${claudeProbe.backoffUntil}` : "";
-    await appendLog(`CLAUDE PROBE ${claudeProbe.lastError}${backoff}`, logPath);
+  if (!dryRun && snapshot.claudeProbed) {
+    if (claudeProbe?.tokenRenewedAt === claudeProbe?.lastAttemptAt) {
+      await appendLog("CLAUDE TOKEN renewed via `claude auth status`", logPath);
+    }
+    if (claudeProbe?.renewError) {
+      await appendLog(`CLAUDE TOKEN renewal failed: ${claudeProbe.renewError}`, logPath);
+    }
+    if (claudeProbe?.lastError) {
+      const backoff = claudeProbe.backoffUntil ? `; backing off until ${claudeProbe.backoffUntil}` : "";
+      await appendLog(`CLAUDE PROBE ${claudeProbe.lastError}${backoff}`, logPath);
+    }
+  }
+  const signInWarning = dryRun ? null : signInExpiryWarning(claudeProbe);
+  if (signInWarning) {
+    await appendLog(signInWarning, logPath);
+    claudeProbe.signInWarnedAt = new Date().toISOString();
   }
 
   const decisions = [];

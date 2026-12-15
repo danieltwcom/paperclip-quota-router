@@ -10,7 +10,11 @@
  *
  * State is persisted in quota-router-state.json under `claudeProbe`:
  *   { lastAttemptAt, lastGood: { at, claude_all, claude_fable },
- *     backoffUntil, consecutive429, lastError }
+ *     backoffUntil, consecutive429, lastError,
+ *     tokenRenewedAt, renewError, refreshTokenExpiresAt, signInWarnedAt }
+ *
+ * Expired access tokens (HTTP 401) are renewed by the probe through
+ * `claude auth status`; see probeClaudeQuota in probes.js.
  */
 
 export const CLAUDE_PROBE_INTERVAL_MS = 20 * 60_000;
@@ -36,7 +40,30 @@ export function emptyClaudeProbeState() {
     backoffUntil: null,
     consecutive429: 0,
     lastError: null,
+    tokenRenewedAt: null,
+    renewError: null,
+    refreshTokenExpiresAt: null,
+    signInWarnedAt: null,
   };
+}
+
+export const SIGN_IN_WARNING_WINDOW_MS = 7 * 24 * 60 * 60_000;
+export const SIGN_IN_WARNING_REPEAT_MS = 24 * 60 * 60_000;
+
+/**
+ * The Claude Code sign-in (refresh token) itself expires; only `claude auth login`
+ * fixes that. Return a warning line when it is within 7 days (or past), at most
+ * once a day, or null.
+ */
+export function signInExpiryWarning(state, nowMs = Date.now()) {
+  const expiresMs = parseMs(state?.refreshTokenExpiresAt);
+  if (expiresMs === null || expiresMs - nowMs > SIGN_IN_WARNING_WINDOW_MS) return null;
+  const warnedMs = parseMs(state?.signInWarnedAt);
+  if (warnedMs !== null && nowMs - warnedMs < SIGN_IN_WARNING_REPEAT_MS) return null;
+  const days = Math.ceil((expiresMs - nowMs) / (24 * 60 * 60_000));
+  return expiresMs <= nowMs
+    ? `CLAUDE SIGN-IN EXPIRED at ${state.refreshTokenExpiresAt}; run "claude auth login" on this PC`
+    : `CLAUDE SIGN-IN expires ${state.refreshTokenExpiresAt} (in ${days} day${days === 1 ? "" : "s"}); run "claude auth login" before then`;
 }
 
 /** Backoff after the nth consecutive 429 (n >= 1), honouring a usable Retry-After. */
@@ -108,7 +135,13 @@ export async function resolveClaudeQuotas({
   }
 
   const result = await probe();
-  const next = { ...prev, lastAttemptAt: iso(nowMs) };
+  const next = {
+    ...prev,
+    lastAttemptAt: iso(nowMs),
+    tokenRenewedAt: result?.tokenRenewed ? iso(nowMs) : prev.tokenRenewedAt,
+    renewError: result?.renewError ?? null,
+    refreshTokenExpiresAt: result?.refreshTokenExpiresAt ?? prev.refreshTokenExpiresAt,
+  };
 
   if (result?.claude_all?.ok) {
     next.lastGood = { at: iso(nowMs), claude_all: result.claude_all, claude_fable: result.claude_fable };
