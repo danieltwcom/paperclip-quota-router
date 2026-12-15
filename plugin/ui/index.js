@@ -1073,7 +1073,13 @@ export function QuotaRouterDashboardWidget({ context }) {
       h(
         Muted,
         null,
-        `On Gemini ${summary.byAdapter?.agy_local ?? 0} · Codex ${summary.byAdapter?.codex_local ?? 0} · Claude ${summary.byAdapter?.claude_local ?? 0}`,
+        [
+          `On Gemini ${summary.byAdapter?.agy_local ?? 0} · Codex ${summary.byAdapter?.codex_local ?? 0} · Claude ${summary.byAdapter?.claude_local ?? 0}`,
+          snapshot?.balance?.enabled
+            ? `failover spreads by headroom, max ${Math.round((snapshot.balance.maxShare ?? 0.6) * 100)}% per provider`
+            : "failover follows the fixed provider order",
+          snapshot?.alertsEnabled === false ? "inbox alerts off" : "alerts go to your Paperclip inbox",
+        ].join(" · "),
       ),
       unmanaged.length > 0 &&
         h(

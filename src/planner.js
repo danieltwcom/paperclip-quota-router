@@ -128,6 +128,48 @@ export function needsConfigHygiene(agent, profile, commands, cwd) {
  *    is hard-blocked (>= hardPct / reactive) or unknown.
  * 5. Enforces restorePct hysteresis so promotions don't flap in the 71..92% band.
  */
+/**
+ * Usage left per hour until the next reset, for a profile (the tightest of its
+ * buckets). High when a subscription has plenty left and resets soon
+ * ("use it or lose it"); 0 when a bucket is unreadable or at its hard limit.
+ */
+export function headroomPerHour(profile, quotas, thresholds, nowMs = Date.now()) {
+  const buckets = Array.isArray(profile?.buckets) ? profile.buckets : [];
+  if (buckets.length === 0) return 0;
+  let worst = Infinity;
+  for (const b of buckets) {
+    const q = quotas?.[b];
+    if (!q?.ok || typeof q.worstUsedPct !== "number" || q.reactiveExhausted) return 0;
+    const remaining = Math.max(0, (thresholds?.hardPct ?? 93) - q.worstUsedPct);
+    const resetMs = Date.parse(q.resetAt ?? "");
+    const hours = Number.isFinite(resetMs) ? Math.max(1, (resetMs - nowMs) / 3_600_000) : 168;
+    worst = Math.min(worst, remaining / hours);
+  }
+  return Number.isFinite(worst) ? worst : 0;
+}
+
+/**
+ * Among eligible same-rank peers, pick the one whose subscription has the most
+ * usage left per hour before its reset, discounted by how many agents already
+ * use that provider, and skipping providers at their share cap when possible.
+ */
+export function pickBalancedPeer(candidates, profiles, { quotas, thresholds, loads, total, maxShare, nowMs }) {
+  const cap = Math.max(1, Math.floor((maxShare ?? 1) * Math.max(1, total ?? 1)));
+  const underCap = candidates.filter((i) => (loads?.get(profiles[i].adapterType) ?? 0) < cap);
+  const pool = underCap.length > 0 ? underCap : candidates;
+  let best = pool[0];
+  let bestScore = -Infinity;
+  for (const i of pool) {
+    const load = loads?.get(profiles[i].adapterType) ?? 0;
+    const score = headroomPerHour(profiles[i], quotas, thresholds, nowMs) / (1 + load);
+    if (score > bestScore + 1e-9) {
+      best = i;
+      bestScore = score;
+    }
+  }
+  return best;
+}
+
 export function selectProfileForAgent({
   agentPolicy,
   currentAgent,
@@ -137,6 +179,7 @@ export function selectProfileForAgent({
   reactiveBuckets = null,
   commands,
   cwd,
+  balance = null,
 }) {
   const profiles = agentPolicy.profiles;
   const activeIdxFromConfig = profiles.findIndex((p) => profileMatchesAgent(currentAgent, p));
@@ -180,6 +223,27 @@ export function selectProfileForAgent({
     }
   }
 
+  // Load spreading: when the agent has to fail over within a rank, choose the
+  // peer by headroom instead of fixed order. Never hop between peers: an agent
+  // already on a usable same-rank peer stays there (a switch resets its session).
+  let balanced = false;
+  if (balance?.enabled && targetIndex > 0) {
+    const rank = profiles[targetIndex].qualityRank ?? targetIndex + 1;
+    const usable = (i) => (profiles[i].qualityRank ?? i + 1) === rank && !evals[i].hardBlocked && !evals[i].unknown;
+    const peers = profiles.map((_, i) => i).filter((i) => i > 0 && usable(i));
+    const notSoft = peers.filter((i) => !evals[i].softBlocked);
+    const candidates = notSoft.length > 0 ? notSoft : peers;
+    if (candidates.length > 1) {
+      if (currentIdx > 0 && candidates.includes(currentIdx)) {
+        targetIndex = currentIdx;
+      } else {
+        const pick = pickBalancedPeer(candidates, profiles, { quotas, thresholds, ...balance });
+        balanced = pick !== targetIndex;
+        targetIndex = pick;
+      }
+    }
+  }
+
   // Probe hiccup fail-safe: hold current profile if its bucket is unknown (not reactive failure)
   if (currentIdx >= 0 && currentIdx < profiles.length && evals[currentIdx].unknown) {
     targetIndex = currentIdx;
@@ -217,7 +281,7 @@ export function selectProfileForAgent({
         ? `probe unknown (${chosenEval.bucket}); holding peak ${targetProfile.model}`
         : "peak quality active"
       : chosenRank === homeRank
-        ? `${skippedReasons.length ? skippedReasons.join("; ") + "; " : ""}peer failover within quality rank ${chosenRank} -> ${targetProfile.model}`
+        ? `${skippedReasons.length ? skippedReasons.join("; ") + "; " : ""}peer failover within quality rank ${chosenRank} -> ${targetProfile.model}${balanced ? " (most headroom)" : ""}`
         : `${skippedReasons.join("; ")} -> quality rank ${chosenRank} downgrade ${targetProfile.model}`;
 
   return {

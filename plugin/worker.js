@@ -5,6 +5,7 @@ import path from "node:path";
 
 import { fetchAgents } from "../src/paperclip.js";
 import { acquireRouterLock, describeHolder, releaseRouterLock } from "../src/instance-lock.js";
+import { alertSettings, computeAlerts, syncAlertIssues } from "../src/alerts.js";
 import {
   DEFAULT_POLICY_PATH,
   appendLog,
@@ -81,7 +82,49 @@ export function createQuotaRouterPlugin(deps = {}) {
     releaseLock: deps.releaseLock ?? ((opts) => releaseRouterLock(opts)),
     codeChanged: deps.codeChanged ?? (() => codeChangedSince(LOADED_AT_MS)),
     startupDelays: deps.startupDelays ?? STARTUP_RETRY_DELAYS_MS,
+    syncAlerts: deps.syncAlerts ?? null,
+    fetchCompany:
+      deps.fetchCompany ??
+      (async (baseUrl, companyId) => {
+        const res = await fetch(`${baseUrl}/api/companies/${companyId}`, { signal: AbortSignal.timeout(10_000) });
+        return res.ok ? res.json() : null;
+      }),
   };
+  let alertsBlockedUntil = 0;
+  let alertsLastError = null;
+
+  /** Turn router state into Paperclip tasks. Best effort: never breaks a reconcile. */
+  async function syncAlertsBestEffort(res, savedState) {
+    const settings = alertSettings(res.policy);
+    if (!settings.enabled || !ctxRef?.issues || Date.now() < alertsBlockedUntil) return;
+    try {
+      const alerts = computeAlerts({
+        policy: res.policy,
+        quotas: res.quotas,
+        decisions: res.decisions,
+        catalog: res.catalog ?? savedState?.catalog ?? null,
+        claudeProbe: savedState?.claudeProbe ?? null,
+        settings,
+      });
+      let assigneeUserId = settings.assigneeUserId;
+      if (!assigneeUserId) {
+        const company = await api.fetchCompany(res.policy.paperclipBaseUrl, res.policy.companyId).catch(() => null);
+        assigneeUserId = company?.defaultResponsibleUserId ?? null;
+      }
+      const sync = api.syncAlerts ?? syncAlertIssues;
+      const out = await sync({ issues: ctxRef.issues, companyId: res.policy.companyId, alerts, assigneeUserId });
+      for (const k of out.created) await api.appendLog(`ALERT opened task: ${k}`).catch(() => {});
+      for (const k of out.closed) await api.appendLog(`ALERT closed task: ${k}`).catch(() => {});
+      alertsLastError = null;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (message !== alertsLastError) {
+        await api.appendLog(`ALERT tasks unavailable: ${message} (approve the plugin's task permissions in Paperclip; retrying hourly)`).catch(() => {});
+      }
+      alertsLastError = message;
+      alertsBlockedUntil = Date.now() + 3600_000;
+    }
+  }
 
   let ctxRef = null;
   let policyPathOverride = null;
@@ -178,6 +221,7 @@ export function createQuotaRouterPlugin(deps = {}) {
       );
     }
 
+    await syncAlertsBestEffort(res, savedState);
     return { res, agentsById, savedState };
   }
 
@@ -496,6 +540,7 @@ export function createQuotaRouterPlugin(deps = {}) {
           reconciling: Boolean(inFlightReconcile),
           lastRunSummary,
           lastError,
+          alertsError: alertsLastError,
         },
       };
     },
