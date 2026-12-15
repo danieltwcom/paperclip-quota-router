@@ -3,101 +3,428 @@ import { usePluginAction, usePluginData, usePluginToast } from "@paperclipai/plu
 
 const h = React.createElement;
 
-function formatRelativeTime(iso) {
-  if (!iso) return "Never";
-  const ms = Date.parse(iso);
-  if (!Number.isFinite(ms)) return String(iso);
-  const diffSec = Math.max(0, Math.round((Date.now() - ms) / 1000));
-  if (diffSec < 10) return "just now";
-  if (diffSec < 60) return `${diffSec}s ago`;
-  const diffMin = Math.round(diffSec / 60);
-  if (diffMin < 60) return `${diffMin}m ago`;
-  const diffHr = Math.round(diffMin / 60);
-  if (diffHr < 48) return `${diffHr}h ago`;
-  return `${Math.round(diffHr / 24)}d ago`;
+// ---------------------------------------------------------------------------
+// Formatting helpers
+// ---------------------------------------------------------------------------
+
+const MUTED = "var(--muted-foreground, #8b8f98)";
+const BORDER = "var(--border, rgba(128,128,128,0.22))";
+const SUBTLE_BG = "var(--muted, rgba(128,128,128,0.08))";
+const MONO = "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace";
+
+const TONES = {
+  ok: { fg: "#10b981", bg: "rgba(16, 185, 129, 0.14)", border: "rgba(16, 185, 129, 0.35)" },
+  warn: { fg: "#f59e0b", bg: "rgba(245, 158, 11, 0.14)", border: "rgba(245, 158, 11, 0.35)" },
+  error: { fg: "#ef4444", bg: "rgba(239, 68, 68, 0.14)", border: "rgba(239, 68, 68, 0.35)" },
+  info: { fg: "#60a5fa", bg: "rgba(59, 130, 246, 0.12)", border: "rgba(59, 130, 246, 0.35)" },
+  muted: { fg: MUTED, bg: SUBTLE_BG, border: BORDER },
+};
+
+function parseMs(iso) {
+  const ms = typeof iso === "string" ? Date.parse(iso) : NaN;
+  return Number.isFinite(ms) ? ms : null;
 }
 
-function formatResetEta(iso) {
-  if (!iso) return null;
-  const ms = Date.parse(iso);
-  if (!Number.isFinite(ms)) return null;
-  const diffMs = ms - Date.now();
-  if (diffMs <= 0) return "resetting";
-  const totalMin = Math.round(diffMs / 60_000);
-  if (totalMin < 60) return `resets in ${totalMin}m`;
-  const totalHr = Math.floor(totalMin / 60);
-  const remMin = totalMin % 60;
-  if (totalHr < 24) return `resets in ${totalHr}h ${remMin}m`;
-  const days = Math.floor(totalHr / 24);
-  const remHr = totalHr % 24;
-  return `resets in ${days}d ${remHr}h`;
+function formatDuration(ms) {
+  const totalMin = Math.max(0, Math.round(ms / 60_000));
+  if (totalMin < 1) return "<1m";
+  if (totalMin < 60) return `${totalMin}m`;
+  const hr = Math.floor(totalMin / 60);
+  if (hr < 24) return `${hr}h ${totalMin % 60}m`;
+  return `${Math.floor(hr / 24)}d ${hr % 24}h`;
+}
+
+function formatAgo(iso, now) {
+  const ms = parseMs(iso);
+  if (ms === null) return "never";
+  const diff = now - ms;
+  if (diff < 10_000) return "just now";
+  if (diff < 60_000) return `${Math.round(diff / 1000)}s ago`;
+  return `${formatDuration(diff)} ago`;
+}
+
+function formatIn(iso, now) {
+  const ms = parseMs(iso);
+  if (ms === null) return null;
+  return ms <= now ? "now" : `in ${formatDuration(ms - now)}`;
+}
+
+function formatLocal(iso) {
+  const ms = parseMs(iso);
+  if (ms === null) return "";
+  return new Date(ms).toLocaleString(undefined, {
+    weekday: "short",
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+function formatPct(value) {
+  if (typeof value !== "number" || !Number.isFinite(value)) return "—";
+  const rounded = Math.round(value * 10) / 10;
+  return `${Number.isInteger(rounded) ? rounded : rounded.toFixed(1)}%`;
 }
 
 function shortAdapter(adapterType) {
-  if (adapterType === "agy_local") return "agy";
+  if (adapterType === "agy_local") return "gemini";
   if (adapterType === "codex_local") return "codex";
   if (adapterType === "claude_local") return "claude";
-  return adapterType || "-";
+  return adapterType || "—";
 }
 
-function meterColors(quota, thresholds) {
-  const soft = thresholds?.softPct ?? 80;
-  const hard = thresholds?.hardPct ?? 93;
-  if (!quota.ok || quota.reactiveExhausted || (quota.worstUsedPct ?? 0) >= hard) {
-    return { bar: "#ef4444", text: "#dc2626", bg: "rgba(239, 68, 68, 0.12)" };
-  }
-  if ((quota.worstUsedPct ?? 0) >= soft) {
-    return { bar: "#f59e0b", text: "#d97706", bg: "rgba(245, 158, 11, 0.12)" };
-  }
-  return { bar: "#10b981", text: "#059669", bg: "rgba(16, 185, 129, 0.12)" };
+/** Model names already name their provider (claude-*, gemini-*, gpt-*); only prefix ones that don't. */
+function modelRef(adapterType, model) {
+  if (!model) return "—";
+  const short = shortAdapter(adapterType);
+  return /^(claude|gemini|gpt|o\d)/i.test(model) ? model : `${short}/${model}`;
 }
 
-function statusBadgeStyle(tone) {
-  const palette = {
-    ok: { color: "#059669", bg: "rgba(16, 185, 129, 0.14)", border: "rgba(16, 185, 129, 0.35)" },
-    warn: { color: "#d97706", bg: "rgba(245, 158, 11, 0.14)", border: "rgba(245, 158, 11, 0.35)" },
-    error: { color: "#dc2626", bg: "rgba(239, 68, 68, 0.14)", border: "rgba(239, 68, 68, 0.35)" },
-    muted: {
-      color: "var(--muted-foreground, #6b7280)",
-      bg: "var(--muted, rgba(128,128,128,0.1))",
-      border: "var(--border, rgba(128,128,128,0.25))",
+function prettyReason(reason) {
+  return typeof reason === "string" ? reason.replace(/->/g, "→") : reason;
+}
+
+function toneForPct(pct, thresholds) {
+  if (typeof pct !== "number") return "muted";
+  if (pct >= (thresholds?.hardPct ?? 93)) return "error";
+  if (pct >= (thresholds?.softPct ?? 80)) return "warn";
+  return "ok";
+}
+
+// ---------------------------------------------------------------------------
+// Small presentational pieces
+// ---------------------------------------------------------------------------
+
+function Badge({ tone = "muted", title, children }) {
+  const c = TONES[tone] || TONES.muted;
+  return h(
+    "span",
+    {
+      title,
+      style: {
+        display: "inline-flex",
+        alignItems: "center",
+        padding: "1px 7px",
+        borderRadius: "999px",
+        fontSize: "11px",
+        fontWeight: 600,
+        lineHeight: 1.5,
+        color: c.fg,
+        backgroundColor: c.bg,
+        border: `1px solid ${c.border}`,
+        whiteSpace: "nowrap",
+      },
     },
-  };
-  const c = palette[tone] || palette.muted;
-  return {
-    display: "inline-flex",
-    alignItems: "center",
-    padding: "2px 8px",
-    borderRadius: "999px",
-    fontSize: "11px",
-    fontWeight: 600,
-    lineHeight: 1.4,
-    color: c.color,
-    backgroundColor: c.bg,
-    border: `1px solid ${c.border}`,
-    whiteSpace: "nowrap",
-  };
+    children,
+  );
 }
 
-function buttonStyle(variant, disabled) {
-  const isPrimary = variant === "primary";
-  return {
-    padding: "4px 10px",
-    fontSize: "12px",
-    fontWeight: 500,
-    borderRadius: "6px",
-    border: isPrimary ? "1px solid transparent" : "1px solid var(--border, rgba(128,128,128,0.3))",
-    backgroundColor: isPrimary
-      ? "var(--primary, #18181b)"
-      : "var(--background, transparent)",
-    color: isPrimary
-      ? "var(--primary-foreground, #ffffff)"
-      : "var(--foreground, inherit)",
-    cursor: disabled ? "not-allowed" : "pointer",
-    opacity: disabled ? 0.55 : 1,
-    lineHeight: 1.4,
-  };
+function Button({ variant = "default", disabled, onClick, children, title }) {
+  const primary = variant === "primary";
+  return h(
+    "button",
+    {
+      type: "button",
+      title,
+      disabled,
+      onClick,
+      style: {
+        padding: "4px 10px",
+        fontSize: "12px",
+        fontWeight: 500,
+        borderRadius: "6px",
+        border: primary ? "1px solid transparent" : `1px solid ${BORDER}`,
+        backgroundColor: primary ? "var(--primary, #18181b)" : "transparent",
+        color: primary ? "var(--primary-foreground, #ffffff)" : "var(--foreground, inherit)",
+        cursor: disabled ? "not-allowed" : "pointer",
+        opacity: disabled ? 0.55 : 1,
+        lineHeight: 1.4,
+        whiteSpace: "nowrap",
+      },
+    },
+    children,
+  );
 }
+
+function SectionTitle({ children, right }) {
+  return h(
+    "div",
+    {
+      style: {
+        display: "flex",
+        alignItems: "baseline",
+        justifyContent: "space-between",
+        gap: "8px",
+        fontSize: "11px",
+        fontWeight: 600,
+        textTransform: "uppercase",
+        letterSpacing: "0.04em",
+        color: MUTED,
+      },
+    },
+    h("span", null, children),
+    right ? h("span", { style: { textTransform: "none", letterSpacing: 0, fontWeight: 500 } }, right) : null,
+  );
+}
+
+function Panel({ children, style }) {
+  return h(
+    "div",
+    {
+      style: {
+        border: `1px solid ${BORDER}`,
+        borderRadius: "8px",
+        padding: "10px 12px",
+        display: "grid",
+        gap: "8px",
+        alignContent: "start",
+        minWidth: 0,
+        ...style,
+      },
+    },
+    children,
+  );
+}
+
+function Muted({ children, title, style }) {
+  return h(
+    "div",
+    { title, style: { fontSize: "11px", lineHeight: 1.45, color: MUTED, overflowWrap: "anywhere", ...style } },
+    children,
+  );
+}
+
+function Mono({ children, title }) {
+  return h(
+    "span",
+    { title, style: { fontFamily: MONO, fontSize: "11px", overflowWrap: "anywhere" } },
+    children,
+  );
+}
+
+function StatusDot({ status }) {
+  const color =
+    status === "running" ? "#60a5fa" : status === "idle" ? "#10b981" : status === "error" ? "#ef4444" : "#8b8f98";
+  return h("span", {
+    title: status,
+    style: { display: "inline-block", width: "7px", height: "7px", borderRadius: "50%", backgroundColor: color, flex: "none" },
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Quota cards
+// ---------------------------------------------------------------------------
+
+function WindowRow({ w, thresholds, now }) {
+  const tone = w.idle ? "muted" : toneForPct(w.usedPct, thresholds);
+  const pct = typeof w.usedPct === "number" ? Math.max(0, Math.min(100, w.usedPct)) : 0;
+  const eta = w.idle ? "not started" : formatIn(w.resetAt, now);
+  return h(
+    "div",
+    {
+      title: w.resetAt ? `${w.key} window resets ${formatLocal(w.resetAt)}` : undefined,
+      style: {
+        display: "grid",
+        gridTemplateColumns: "22px minmax(40px, 1fr) 46px 64px",
+        alignItems: "center",
+        gap: "8px",
+        fontSize: "11px",
+        fontVariantNumeric: "tabular-nums",
+      },
+    },
+    h("span", { style: { color: MUTED, fontWeight: 600 } }, w.key),
+    h(
+      "div",
+      { style: { height: "6px", borderRadius: "999px", backgroundColor: SUBTLE_BG, overflow: "hidden" } },
+      h("div", {
+        style: {
+          width: `${pct}%`,
+          height: "100%",
+          borderRadius: "999px",
+          backgroundColor: TONES[tone].fg,
+          transition: "width 200ms ease",
+        },
+      }),
+    ),
+    h(
+      "span",
+      { style: { textAlign: "right", fontWeight: 600, color: w.idle ? MUTED : TONES[tone].fg } },
+      w.idle ? "0%" : formatPct(w.usedPct),
+    ),
+    h("span", { style: { textAlign: "right", color: MUTED, whiteSpace: "nowrap" } }, eta ?? ""),
+  );
+}
+
+function quotaFooterLines(q, claudeProbe, now) {
+  const lines = [];
+  const d = q.details || {};
+  if (q.key === "gemini" && Array.isArray(d.pools)) {
+    for (const pool of d.pools) {
+      const worst = Math.max(0, ...pool.windows.map((w) => w.usedPct ?? 0));
+      lines.push(`${pool.name} pool: ${formatPct(worst)} used`);
+    }
+  }
+  if (q.key === "codex") {
+    const keys = q.windows.map((w) => w.key);
+    if (keys.length === 1 && keys[0] === "7d") lines.push("Weekly limit only on this plan (no 5h window)");
+    if (Array.isArray(d.models) && d.models.length > 0) {
+      const blocked = d.models.filter((m) => m.available === false);
+      lines.push(
+        blocked.length > 0
+          ? `Blocked: ${blocked.map((m) => `${m.id}${m.availableAt ? ` (back ${formatIn(m.availableAt, now)})` : ""}`).join(", ")}`
+          : `Models available: ${d.models.map((m) => m.id).join(", ")}`,
+      );
+    }
+    if (d.credits) {
+      lines.push(d.credits.unlimited ? "Credits: unlimited" : `Credits: ${d.credits.hasCredits ? d.credits.balance : "none"}`);
+    }
+  }
+  if (q.key === "claude_all") {
+    if (Array.isArray(d.breakdown) && d.breakdown.length > 0) {
+      lines.push(`Used by: ${d.breakdown.map((r) => `${r.name} ${formatPct(r.pctOfLimit)}`).join(" · ")}`);
+    }
+    const otherScoped = (d.scoped || []).filter((s) => !/fable/i.test(s.name));
+    for (const s of otherScoped) lines.push(`${s.name} limit: ${formatPct(s.usedPct)}`);
+    if (d.extraUsageEnabled !== null && d.extraUsageEnabled !== undefined) {
+      lines.push(`Extra usage: ${d.extraUsageEnabled ? "on" : "off"}`);
+    }
+  }
+  if (q.key === "claude_fable" && typeof q.cappedByAllPct === "number") {
+    lines.push(`Also limited by Claude all-models (${formatPct(q.cappedByAllPct)})`);
+  }
+  if ((q.key === "claude_all" || q.key === "claude_fable") && claudeProbe) {
+    const p = claudeProbe;
+    if (p.backoffUntil) {
+      lines.push({ tone: "warn", text: `Rate-limited by Anthropic, next check ${formatIn(p.backoffUntil, now)}` });
+    } else if (q.key === "claude_all") {
+      const read = p.lastReadingAt ? `Read ${formatAgo(p.lastReadingAt, now)}` : "No reading yet";
+      const next = p.nextCheckAt ? ` · next check ${formatIn(p.nextCheckAt, now)}` : "";
+      lines.push(`${read}${next}`);
+    }
+    if (q.key === "claude_all" && p.renewError) {
+      lines.push({ tone: "error", text: `Token renewal failed: ${p.renewError}` });
+    }
+    const signInMs = parseMs(p.signInExpiresAt);
+    if (q.key === "claude_all" && signInMs !== null && signInMs - now < 14 * 24 * 3600_000) {
+      lines.push({
+        tone: signInMs - now < 7 * 24 * 3600_000 ? "error" : "warn",
+        text: `Claude sign-in expires ${formatIn(p.signInExpiresAt, now)}: run "claude auth login"`,
+      });
+    }
+  }
+  if (q.reactiveExhausted) {
+    lines.push({ tone: "error", text: `Run hit a quota limit (${q.reactiveAgent || "agent"}); cooling down` });
+  }
+  return lines;
+}
+
+function QuotaCard({ q, thresholds, claudeProbe, now }) {
+  const tone = q.ok ? (q.reactiveExhausted ? "error" : toneForPct(q.worstUsedPct, thresholds)) : "error";
+  const windows = q.windows && q.windows.length > 0
+    ? q.windows
+    : [
+        typeof q.fiveHourUsedPct === "number" && { key: "5h", usedPct: q.fiveHourUsedPct, resetAt: null },
+        typeof q.weeklyUsedPct === "number" && { key: "7d", usedPct: q.weeklyUsedPct, resetAt: q.resetAt },
+      ].filter(Boolean);
+  const footer = q.ok ? quotaFooterLines(q, claudeProbe, now) : [];
+
+  return h(
+    Panel,
+    { style: { gap: "7px" } },
+    h(
+      "div",
+      { style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px", minWidth: 0 } },
+      h(
+        "div",
+        { style: { display: "flex", alignItems: "baseline", gap: "6px", minWidth: 0, flexWrap: "wrap" } },
+        h("span", { style: { fontSize: "13px", fontWeight: 600 } }, q.label),
+        q.sublabel && h("span", { style: { fontSize: "11px", color: MUTED } }, q.sublabel),
+        q.planType && h(Badge, { tone: "muted" }, q.planType),
+      ),
+      h(
+        "span",
+        { style: { fontSize: "13px", fontWeight: 700, color: TONES[tone].fg, fontVariantNumeric: "tabular-nums" } },
+        q.ok ? formatPct(q.worstUsedPct) : "Error",
+      ),
+    ),
+    q.ok
+      ? windows.length > 0
+        ? h("div", { style: { display: "grid", gap: "5px" } }, windows.map((w) => h(WindowRow, { key: w.key, w, thresholds, now })))
+        : h(Muted, null, "No usage windows reported")
+      : h(Muted, { style: { color: TONES.error.fg } }, q.error || "Usage check failed"),
+    footer.length > 0 &&
+      h(
+        "div",
+        { style: { display: "grid", gap: "2px", borderTop: `1px solid ${BORDER}`, paddingTop: "6px" } },
+        footer.map((line, i) =>
+          typeof line === "string"
+            ? h(Muted, { key: i }, line)
+            : h(Muted, { key: i, style: { color: TONES[line.tone]?.fg ?? MUTED } }, line.text),
+        ),
+      ),
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Agent rows
+// ---------------------------------------------------------------------------
+
+function routeBadge(a) {
+  if (a.missing) return h(Badge, { tone: "error" }, "missing");
+  if (a.isDowngrade) return h(Badge, { tone: "error" }, `Downgrade · R${a.qualityRank ?? "?"}`);
+  if (a.isFailover) return h(Badge, { tone: "warn" }, `Failover · R${a.qualityRank ?? "?"}`);
+  return h(Badge, { tone: "ok" }, "Peak");
+}
+
+function AgentRow({ a, showReason = true }) {
+  const moved = a.isFailover || a.isDowngrade;
+  return h(
+    "div",
+    {
+      style: {
+        display: "grid",
+        gap: "3px",
+        padding: "7px 0",
+        borderBottom: `1px solid ${BORDER}`,
+        minWidth: 0,
+      },
+    },
+    h(
+      "div",
+      { style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px", minWidth: 0 } },
+      h(
+        "div",
+        { style: { display: "flex", alignItems: "center", gap: "6px", minWidth: 0 } },
+        h(StatusDot, { status: a.status }),
+        h(
+          "span",
+          {
+            title: a.name,
+            style: { fontSize: "12px", fontWeight: 600, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" },
+          },
+          a.name,
+        ),
+        a.deferred && h(Badge, { tone: "info", title: "Running now; the switch waits until it is idle" }, "waiting for idle"),
+      ),
+      routeBadge(a),
+    ),
+    !a.missing &&
+      h(
+        "div",
+        { style: { color: MUTED } },
+        moved && a.primaryModel
+          ? h(Mono, null, `${modelRef(a.primaryAdapter, a.primaryModel)} → ${modelRef(a.adapterType, a.model)}`)
+          : h(Mono, null, modelRef(a.adapterType, a.model)),
+        a.effort ? h("span", { style: { fontSize: "11px" } }, ` · effort ${a.effort}`) : null,
+      ),
+    showReason && a.reason && !/^peak quality active$/i.test(a.reason) && h(Muted, null, prettyReason(a.reason)),
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Widget
+// ---------------------------------------------------------------------------
 
 export function QuotaRouterDashboardWidget({ context }) {
   const { data: fetchedSnapshot, loading, error, refresh } = usePluginData("snapshot", {});
@@ -111,17 +438,22 @@ export function QuotaRouterDashboardWidget({ context }) {
   const [actionError, setActionError] = useState(null);
   const [dryRunPlan, setDryRunPlan] = useState(null);
   const [activeTab, setActiveTab] = useState(null);
+  const [now, setNow] = useState(() => Date.now());
 
   useEffect(() => {
     setActionSnapshot(null);
   }, [fetchedSnapshot]);
 
   useEffect(() => {
-    const id = setInterval(() => {
-      refresh();
-    }, 60_000);
+    const id = setInterval(() => refresh(), 60_000);
     return () => clearInterval(id);
   }, [refresh]);
+
+  // Keep "x ago" / "in x" labels current between data refreshes.
+  useEffect(() => {
+    const id = setInterval(() => setNow(Date.now()), 15_000);
+    return () => clearInterval(id);
+  }, []);
 
   const snapshot = actionSnapshot ?? fetchedSnapshot;
 
@@ -136,73 +468,59 @@ export function QuotaRouterDashboardWidget({ context }) {
     [pushToast],
   );
 
-  const handleRefresh = useCallback(async () => {
-    setBusyAction("refresh");
-    setActionError(null);
-    try {
-      const next = await runRefreshAction({ companyId: context?.companyId });
-      setActionSnapshot(next);
-      notify("Quota Router refreshed", "Live subscription meters updated.", "success");
-    } catch (err) {
-      const msg = err?.message || String(err);
-      setActionError(msg);
-      notify("Quota Router refresh failed", msg, "error");
-    } finally {
-      setBusyAction(null);
-    }
-  }, [context?.companyId, notify, runRefreshAction]);
+  const runAction = useCallback(
+    async (key, fn, onResult) => {
+      setBusyAction(key);
+      setActionError(null);
+      try {
+        const res = await fn({ companyId: context?.companyId });
+        onResult(res);
+        setNow(Date.now());
+      } catch (err) {
+        const msg = err?.message || String(err);
+        setActionError(msg);
+        notify(`Quota Router ${key} failed`, msg, "error");
+      } finally {
+        setBusyAction(null);
+      }
+    },
+    [context?.companyId, notify],
+  );
 
-  const handleDryRun = useCallback(async () => {
-    setBusyAction("dry-run");
-    setActionError(null);
-    try {
-      const res = await runDryRunAction({ companyId: context?.companyId });
-      if (res?.snapshot) setActionSnapshot(res.snapshot);
-      setDryRunPlan(res?.planned ?? null);
-      const count = res?.planned?.wouldChange ?? 0;
-      notify(
-        "Dry run complete",
-        count > 0 ? `${count} agent(s) would switch.` : "No agent switches needed.",
-        "info",
-      );
-    } catch (err) {
-      const msg = err?.message || String(err);
-      setActionError(msg);
-      notify("Dry run failed", msg, "error");
-    } finally {
-      setBusyAction(null);
-    }
-  }, [context?.companyId, notify, runDryRunAction]);
+  const handleRefresh = useCallback(
+    () =>
+      runAction("refresh", runRefreshAction, (next) => {
+        setActionSnapshot(next);
+        notify("Quota Router refreshed", "Usage meters updated.", "success");
+      }),
+    [notify, runAction, runRefreshAction],
+  );
 
-  const handleReconcile = useCallback(async () => {
-    setBusyAction("reconcile");
-    setActionError(null);
-    try {
-      const res = await runReconcileAction({ companyId: context?.companyId });
-      if (res?.snapshot) setActionSnapshot(res.snapshot);
-      setDryRunPlan(null);
-      const changed = res?.applied?.changed ?? 0;
-      const deferred = res?.applied?.deferred ?? 0;
-      notify(
-        "Reconciliation complete",
-        `${changed} switched, ${deferred} deferred.`,
-        changed > 0 ? "success" : "info",
-      );
-    } catch (err) {
-      const msg = err?.message || String(err);
-      setActionError(msg);
-      notify("Reconcile failed", msg, "error");
-    } finally {
-      setBusyAction(null);
-    }
-  }, [context?.companyId, notify, runReconcileAction]);
+  const handleDryRun = useCallback(
+    () =>
+      runAction("dry-run", runDryRunAction, (res) => {
+        if (res?.snapshot) setActionSnapshot(res.snapshot);
+        setDryRunPlan(res?.planned ?? null);
+        const count = res?.planned?.wouldChange ?? 0;
+        notify("Dry run complete", count > 0 ? `${count} agent(s) would switch.` : "No agent switches needed.", "info");
+      }),
+    [notify, runAction, runDryRunAction],
+  );
+
+  const handleReconcile = useCallback(
+    () =>
+      runAction("reconcile", runReconcileAction, (res) => {
+        if (res?.snapshot) setActionSnapshot(res.snapshot);
+        setDryRunPlan(null);
+        const changed = res?.applied?.changed ?? 0;
+        const deferred = res?.applied?.deferred ?? 0;
+        notify("Reconcile complete", `${changed} switched, ${deferred} waiting for idle.`, changed > 0 ? "success" : "info");
+      }),
+    [notify, runAction, runReconcileAction],
+  );
 
   if (loading && !snapshot) {
-    return h(
-      "div",
-      { style: { fontSize: "13px", color: "var(--muted-foreground, #6b7280)", padding: "8px 0" } },
-      "Loading Quota Router...",
-    );
+    return h(Muted, { style: { fontSize: "13px", padding: "8px 0" } }, "Loading Quota Router…");
   }
 
   if (error && !snapshot) {
@@ -210,117 +528,85 @@ export function QuotaRouterDashboardWidget({ context }) {
       "div",
       { style: { display: "grid", gap: "8px", fontSize: "13px" } },
       h("div", { style: { fontWeight: 600 } }, "Quota Router"),
-      h(
-        "div",
-        { style: { color: "var(--destructive, #dc2626)" } },
-        error.message || "Failed to load quota router state.",
-      ),
-      h(
-        "div",
-        null,
-        h(
-          "button",
-          { type: "button", style: buttonStyle("default", false), onClick: () => refresh() },
-          "Retry",
-        ),
-      ),
+      h("div", { style: { color: TONES.error.fg } }, error.message || "Failed to load quota router state."),
+      h("div", null, h(Button, { onClick: () => refresh() }, "Retry")),
     );
   }
 
   const summary = snapshot?.summary ?? {
-    total: 0,
-    peak: 0,
-    failover: 0,
-    downgrade: 0,
-    deferred: 0,
-    running: 0,
-    idle: 0,
-    missing: 0,
+    total: 0, peak: 0, failover: 0, downgrade: 0, deferred: 0, running: 0, idle: 0, missing: 0,
     byAdapter: { agy_local: 0, codex_local: 0, claude_local: 0 },
   };
   const thresholds = snapshot?.thresholds ?? { softPct: 80, hardPct: 93, restorePct: 70 };
   const quotas = Array.isArray(snapshot?.quotas) ? snapshot.quotas : [];
   const agents = Array.isArray(snapshot?.agents) ? snapshot.agents : [];
   const history = Array.isArray(snapshot?.history) ? snapshot.history : [];
-  const nonPeakAgents = agents.filter((a) => a.isFailover || a.isDowngrade || a.deferred || a.missing);
+  const unmanaged = Array.isArray(snapshot?.unmanaged) ? snapshot.unmanaged : [];
+  const claudeProbe = snapshot?.claudeProbe ?? null;
+  const movedAgents = agents.filter((a) => a.isFailover || a.isDowngrade || a.deferred || a.missing);
+  const MOVED_PREVIEW = 6;
 
   let overallTone = "ok";
-  let overallLabel = "All Peak";
+  let overallLabel = "All on peak models";
   if (!snapshot?.ok) {
     overallTone = "error";
     overallLabel = "Error";
   } else if (summary.downgrade > 0) {
     overallTone = "error";
-    overallLabel = `${summary.downgrade} Downgrade`;
+    overallLabel = `${summary.downgrade} downgraded`;
   } else if (summary.failover > 0) {
     overallTone = "warn";
-    overallLabel = `${summary.failover} Failover`;
+    overallLabel = `${summary.failover} on failover`;
   }
 
   const isBusy = busyAction !== null;
+  const pollMin = Math.round((snapshot?.pollIntervalSec ?? 180) / 60);
 
-  return h(
-    "div",
-    { style: { display: "grid", gap: "12px", color: "var(--foreground, inherit)" } },
-    // Header
+  const stat = (label, value, tone) =>
     h(
       "div",
       {
-        style: {
-          display: "flex",
-          flexWrap: "wrap",
-          alignItems: "center",
-          justifyContent: "space-between",
-          gap: "8px",
-        },
+        key: label,
+        style: { display: "grid", gap: "1px", padding: "6px 8px", borderRadius: "6px", backgroundColor: SUBTLE_BG, minWidth: 0 },
       },
       h(
+        "span",
+        { style: { fontSize: "15px", fontWeight: 700, fontVariantNumeric: "tabular-nums", color: value > 0 && tone ? TONES[tone].fg : "inherit" } },
+        String(value ?? 0),
+      ),
+      h("span", { style: { fontSize: "11px", color: MUTED, whiteSpace: "nowrap" } }, label),
+    );
+
+  return h(
+    "div",
+    { style: { display: "grid", gap: "12px", color: "var(--foreground, inherit)", minWidth: 0 } },
+
+    // Header
+    h(
+      "div",
+      { style: { display: "flex", flexWrap: "wrap", alignItems: "flex-start", justifyContent: "space-between", gap: "8px 12px" } },
+      h(
         "div",
-        { style: { display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" } },
-        h("span", { style: { fontSize: "14px", fontWeight: 600 } }, "Quota Router"),
-        h("span", { style: statusBadgeStyle(overallTone) }, overallLabel),
+        { style: { display: "grid", gap: "3px", minWidth: 0 } },
         h(
-          "span",
-          {
-            title: snapshot?.lastCheckedAt || undefined,
-            style: { fontSize: "11px", color: "var(--muted-foreground, #6b7280)" },
-          },
-          `Updated ${formatRelativeTime(snapshot?.lastCheckedAt)}`,
+          "div",
+          { style: { display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" } },
+          h("span", { style: { fontSize: "14px", fontWeight: 600 } }, "Quota Router"),
+          h(Badge, { tone: overallTone }, overallLabel),
+          snapshot?.reconciling && h(Badge, { tone: "info" }, "reconciling…"),
+        ),
+        h(
+          Muted,
+          { title: snapshot?.lastCheckedAt ? formatLocal(snapshot.lastCheckedAt) : undefined },
+          `Checked ${formatAgo(snapshot?.lastCheckedAt, now)} · runs every ${pollMin} min`,
         ),
       ),
       h(
         "div",
         { style: { display: "flex", alignItems: "center", gap: "6px", flexWrap: "wrap" } },
-        h(
-          "button",
-          {
-            type: "button",
-            disabled: isBusy,
-            style: buttonStyle("default", isBusy),
-            onClick: handleRefresh,
-          },
-          busyAction === "refresh" ? "Refreshing..." : "Refresh",
-        ),
-        h(
-          "button",
-          {
-            type: "button",
-            disabled: isBusy,
-            style: buttonStyle("default", isBusy),
-            onClick: handleDryRun,
-          },
-          busyAction === "dry-run" ? "Checking..." : "Dry Run",
-        ),
-        h(
-          "button",
-          {
-            type: "button",
-            disabled: isBusy,
-            style: buttonStyle("primary", isBusy),
-            onClick: handleReconcile,
-          },
-          busyAction === "reconcile" ? "Running..." : "Reconcile",
-        ),
+        h(Button, { disabled: isBusy, onClick: handleRefresh, title: "Re-read usage (Claude uses its cached reading)" }, busyAction === "refresh" ? "Refreshing…" : "Refresh"),
+        h(Button, { disabled: isBusy, onClick: handleDryRun, title: "Show what a reconcile would change" }, busyAction === "dry-run" ? "Checking…" : "Dry run"),
+        h(Button, { variant: "primary", disabled: isBusy, onClick: handleReconcile, title: "Apply routing now" }, busyAction === "reconcile" ? "Running…" : "Reconcile"),
       ),
     ),
 
@@ -331,418 +617,157 @@ export function QuotaRouterDashboardWidget({ context }) {
         {
           style: {
             fontSize: "12px",
-            color: "#dc2626",
-            backgroundColor: "rgba(239, 68, 68, 0.08)",
-            border: "1px solid rgba(239, 68, 68, 0.25)",
+            color: TONES.error.fg,
+            backgroundColor: TONES.error.bg,
+            border: `1px solid ${TONES.error.border}`,
             borderRadius: "6px",
             padding: "8px 10px",
+            overflowWrap: "anywhere",
           },
         },
         actionError || snapshot.error,
       ),
 
-    // Quota 2x2 Grid
+    // Quota cards
     quotas.length > 0 &&
       h(
         "div",
-        {
-          style: {
-            display: "grid",
-            gridTemplateColumns: "repeat(auto-fit, minmax(190px, 1fr))",
-            gap: "8px",
-          },
-        },
-        quotas.map((q) => {
-          const colors = meterColors(q, thresholds);
-          const pct = typeof q.worstUsedPct === "number" ? Math.max(0, Math.min(100, q.worstUsedPct)) : 0;
-          const resetLabel = formatResetEta(q.resetAt);
-          const windowBits = [];
-          if (typeof q.fiveHourUsedPct === "number") windowBits.push(`5h ${q.fiveHourUsedPct}%`);
-          if (typeof q.weeklyUsedPct === "number") windowBits.push(`7d ${q.weeklyUsedPct}%`);
-          if (resetLabel) windowBits.push(resetLabel);
-          if (q.reactiveExhausted) {
-            windowBits.push(`cooldown (${q.reactiveAgent || "quota"})`);
-          }
-
-          return h(
-            "div",
-            {
-              key: q.key,
-              style: {
-                border: "1px solid var(--border, rgba(128,128,128,0.22))",
-                borderRadius: "8px",
-                padding: "8px 10px",
-                display: "grid",
-                gap: "6px",
-                backgroundColor: "var(--background, transparent)",
-              },
-            },
-            h(
-              "div",
-              {
-                style: {
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: "6px",
-                },
-              },
-              h(
-                "div",
-                { style: { display: "flex", alignItems: "center", gap: "6px", minWidth: 0 } },
-                h("span", { style: { fontSize: "12px", fontWeight: 600 } }, q.label),
-                q.planType &&
-                  h(
-                    "span",
-                    {
-                      style: {
-                        fontSize: "10px",
-                        padding: "1px 5px",
-                        borderRadius: "4px",
-                        backgroundColor: "var(--muted, rgba(128,128,128,0.12))",
-                        color: "var(--muted-foreground, #6b7280)",
-                      },
-                    },
-                    `plan:${q.planType}`,
-                  ),
-              ),
-              h(
-                "span",
-                { style: { fontSize: "12px", fontWeight: 700, color: colors.text } },
-                q.ok && typeof q.worstUsedPct === "number" ? `${q.worstUsedPct}%` : "ERR",
-              ),
-            ),
-            h(
-              "div",
-              {
-                style: {
-                  height: "6px",
-                  borderRadius: "999px",
-                  backgroundColor: "var(--muted, rgba(128,128,128,0.18))",
-                  overflow: "hidden",
-                },
-              },
-              h("div", {
-                style: {
-                  width: `${q.ok ? pct : 100}%`,
-                  height: "100%",
-                  borderRadius: "999px",
-                  backgroundColor: colors.bar,
-                  transition: "width 200ms ease",
-                },
-              }),
-            ),
-            h(
-              "div",
-              {
-                title: q.resetAt || q.error || undefined,
-                style: {
-                  fontSize: "11px",
-                  color: q.ok ? "var(--muted-foreground, #6b7280)" : "#dc2626",
-                  whiteSpace: "nowrap",
-                  overflow: "hidden",
-                  textOverflow: "ellipsis",
-                },
-              },
-              q.ok ? windowBits.join(" · ") || "healthy" : q.error || "Probe failed",
-            ),
-          );
-        }),
+        { style: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(230px, 1fr))", gap: "8px" } },
+        quotas.map((q) => h(QuotaCard, { key: q.key, q, thresholds, claudeProbe, now })),
       ),
 
-    // Fleet Summary Bar
+    // Fleet summary
     h(
       "div",
-      {
-        style: {
-          display: "flex",
-          flexWrap: "wrap",
-          alignItems: "center",
-          justifyContent: "space-between",
-          gap: "6px",
-          fontSize: "12px",
-          padding: "6px 10px",
-          borderRadius: "6px",
-          backgroundColor: "var(--muted, rgba(128,128,128,0.08))",
-        },
-      },
-      h(
-        "span",
-        null,
-        `${summary.total} agents · ${summary.peak} peak · ${summary.failover} failover · ${summary.downgrade} downgrade · ${summary.deferred} deferred · ${summary.running} running`,
-      ),
-      h(
-        "span",
-        { style: { color: "var(--muted-foreground, #6b7280)", fontSize: "11px" } },
-        `agy ${summary.byAdapter?.agy_local ?? 0} · codex ${summary.byAdapter?.codex_local ?? 0} · claude ${summary.byAdapter?.claude_local ?? 0}`,
-      ),
-    ),
-
-    // Dry-Run Preview Banner
-    dryRunPlan &&
+      { style: { display: "grid", gap: "6px" } },
+      h(SectionTitle, { right: `${summary.total} agents managed` }, "Fleet"),
       h(
         "div",
-        {
-          style: {
-            border: "1px solid rgba(59, 130, 246, 0.35)",
-            backgroundColor: "rgba(59, 130, 246, 0.08)",
-            borderRadius: "8px",
-            padding: "8px 10px",
-            display: "grid",
-            gap: "6px",
-            fontSize: "12px",
-          },
-        },
+        { style: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(62px, 1fr))", gap: "6px" } },
+        stat("on peak", summary.peak),
+        stat("failover", summary.failover, "warn"),
+        stat("downgraded", summary.downgrade, "error"),
+        stat("waiting", summary.deferred, "info"),
+        stat("running", summary.running),
+      ),
+      h(
+        Muted,
+        null,
+        `On Gemini ${summary.byAdapter?.agy_local ?? 0} · Codex ${summary.byAdapter?.codex_local ?? 0} · Claude ${summary.byAdapter?.claude_local ?? 0}`,
+      ),
+      unmanaged.length > 0 &&
+        h(
+          Muted,
+          { style: { color: TONES.warn.fg }, title: "Add them to config/policy.json so the router can move them" },
+          `Not managed by the router (${unmanaged.length}): ${unmanaged.map((u) => `${u.name} (${modelRef(u.adapterType, u.model)})`).join(", ")}`,
+        ),
+    ),
+
+    // Dry-run preview
+    dryRunPlan &&
+      h(
+        Panel,
+        { style: { borderColor: TONES.info.border, backgroundColor: TONES.info.bg } },
         h(
           "div",
-          { style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px" } },
+          { style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px", flexWrap: "wrap" } },
           h(
             "strong",
-            null,
-            `Dry Run: ${dryRunPlan.wouldChange} would switch, ${dryRunPlan.deferred} deferred (of ${dryRunPlan.total})`,
+            { style: { fontSize: "12px" } },
+            `Dry run: ${dryRunPlan.wouldChange} would switch, ${dryRunPlan.deferred} waiting (of ${dryRunPlan.total})`,
           ),
           h(
             "div",
             { style: { display: "flex", gap: "6px" } },
-            dryRunPlan.wouldChange > 0 &&
-              h(
-                "button",
-                {
-                  type: "button",
-                  disabled: isBusy,
-                  style: buttonStyle("primary", isBusy),
-                  onClick: handleReconcile,
-                },
-                "Apply Now",
-              ),
-            h(
-              "button",
-              {
-                type: "button",
-                style: buttonStyle("default", false),
-                onClick: () => setDryRunPlan(null),
-              },
-              "Dismiss",
-            ),
+            dryRunPlan.wouldChange > 0 && h(Button, { variant: "primary", disabled: isBusy, onClick: handleReconcile }, "Apply now"),
+            h(Button, { onClick: () => setDryRunPlan(null) }, "Dismiss"),
           ),
         ),
         Array.isArray(dryRunPlan.items) &&
           dryRunPlan.items.length > 0 &&
           h(
             "div",
-            { style: { display: "grid", gap: "2px", fontSize: "11px" } },
-            dryRunPlan.items.slice(0, 8).map((item) =>
+            { style: { display: "grid", gap: "4px" } },
+            dryRunPlan.items.slice(0, 10).map((item) =>
               h(
                 "div",
-                { key: item.agentId },
-                `${item.deferred ? "[DEFER]" : "[SWITCH]"} ${item.name} -> ${shortAdapter(item.targetAdapter)}/${item.targetModel} (${item.reason})`,
+                { key: item.agentId, style: { display: "grid", gap: "1px", minWidth: 0 } },
+                h(
+                  "div",
+                  { style: { display: "flex", gap: "6px", alignItems: "center", fontSize: "12px", fontWeight: 600 } },
+                  item.name,
+                  h(Badge, { tone: item.deferred ? "info" : "warn" }, item.deferred ? "waits for idle" : "would switch"),
+                ),
+                h("div", { style: { color: MUTED } }, h(Mono, null, `→ ${modelRef(item.targetAdapter, item.targetModel)}`)),
+                item.reason && h(Muted, null, prettyReason(item.reason)),
               ),
             ),
           ),
       ),
 
-    // Non-Peak / Deferred Highlights
-    nonPeakAgents.length > 0 &&
+    // Moved agents
+    movedAgents.length > 0 &&
       h(
         "div",
-        {
-          style: {
-            border: "1px solid var(--border, rgba(128,128,128,0.22))",
-            borderRadius: "8px",
-            padding: "8px 10px",
-            display: "grid",
-            gap: "4px",
-          },
-        },
-        h(
-          "div",
-          {
-            style: {
-              fontSize: "11px",
-              fontWeight: 600,
-              textTransform: "uppercase",
-              letterSpacing: "0.04em",
-              color: "var(--muted-foreground, #6b7280)",
-            },
-          },
-          `Active Failovers & Alerts (${nonPeakAgents.length})`,
-        ),
-        h(
-          "div",
-          { style: { display: "grid", gap: "4px", maxHeight: "140px", overflowY: "auto" } },
-          nonPeakAgents.map((a) =>
-            h(
-              "div",
-              {
-                key: a.id,
-                style: {
-                  display: "flex",
-                  flexWrap: "wrap",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: "6px",
-                  fontSize: "12px",
-                },
-              },
-              h(
-                "span",
-                { style: { fontWeight: 500 } },
-                a.name,
-                a.deferred ? " (deferred)" : "",
-              ),
-              h(
-                "span",
-                { style: { fontSize: "11px", color: "var(--muted-foreground, #6b7280)" } },
-                `${a.primaryModel || "-"} -> ${shortAdapter(a.adapterType)}/${a.model || "-"} (R${a.qualityRank ?? "?"})`,
-              ),
-            ),
+        { style: { display: "grid", gap: "2px" } },
+        h(SectionTitle, null, `Moved off their peak model (${movedAgents.length})`),
+        movedAgents.slice(0, MOVED_PREVIEW).map((a) => h(AgentRow, { key: a.id, a, showReason: false })),
+        movedAgents.length > MOVED_PREVIEW &&
+          h(
+            "div",
+            { style: { paddingTop: "4px" } },
+            h(Button, { onClick: () => setActiveTab("agents") }, `Show all ${movedAgents.length}`),
           ),
-        ),
       ),
 
-    // Collapsible Footer Toggles
+    // Tabs
     h(
       "div",
-      { style: { display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" } },
+      { style: { display: "flex", alignItems: "center", gap: "6px", flexWrap: "wrap" } },
       h(
-        "button",
-        {
-          type: "button",
-          style: buttonStyle(activeTab === "agents" ? "primary" : "default", false),
-          onClick: () => setActiveTab((prev) => (prev === "agents" ? null : "agents")),
-        },
-        `All Agents (${agents.length})`,
+        Button,
+        { variant: activeTab === "agents" ? "primary" : "default", onClick: () => setActiveTab((p) => (p === "agents" ? null : "agents")) },
+        `All agents (${agents.length})`,
       ),
       h(
-        "button",
-        {
-          type: "button",
-          style: buttonStyle(activeTab === "history" ? "primary" : "default", false),
-          onClick: () => setActiveTab((prev) => (prev === "history" ? null : "history")),
-        },
-        `Recent Switches (${history.length})`,
+        Button,
+        { variant: activeTab === "history" ? "primary" : "default", onClick: () => setActiveTab((p) => (p === "history" ? null : "history")) },
+        `Recent switches (${history.length})`,
       ),
     ),
 
-    // Expanded All Agents Table
     activeTab === "agents" &&
       h(
         "div",
-        {
-          style: {
-            border: "1px solid var(--border, rgba(128,128,128,0.22))",
-            borderRadius: "8px",
-            maxHeight: "260px",
-            overflow: "auto",
-          },
-        },
-        h(
-          "table",
-          { style: { width: "100%", borderCollapse: "collapse", fontSize: "11px" } },
-          h(
-            "thead",
-            null,
-            h(
-              "tr",
-              {
-                style: {
-                  textAlign: "left",
-                  borderBottom: "1px solid var(--border, rgba(128,128,128,0.22))",
-                  color: "var(--muted-foreground, #6b7280)",
-                },
-              },
-              h("th", { style: { padding: "6px 8px" } }, "Agent"),
-              h("th", { style: { padding: "6px 8px" } }, "Status"),
-              h("th", { style: { padding: "6px 8px" } }, "Active Model"),
-              h("th", { style: { padding: "6px 8px" } }, "Effort"),
-              h("th", { style: { padding: "6px 8px" } }, "Routing"),
-            ),
-          ),
-          h(
-            "tbody",
-            null,
-            agents.map((a) =>
-              h(
-                "tr",
-                {
-                  key: a.id,
-                  style: { borderBottom: "1px solid var(--border, rgba(128,128,128,0.12))" },
-                },
-                h("td", { style: { padding: "5px 8px", fontWeight: 500 } }, a.name),
-                h("td", { style: { padding: "5px 8px" } }, a.status),
-                h(
-                  "td",
-                  { style: { padding: "5px 8px", fontFamily: "monospace" } },
-                  a.missing ? "missing" : `${shortAdapter(a.adapterType)}/${a.model || "-"}`,
-                ),
-                h("td", { style: { padding: "5px 8px" } }, a.effort || "-"),
-                h(
-                  "td",
-                  { style: { padding: "5px 8px", color: "var(--muted-foreground, #6b7280)" } },
-                  a.reason,
-                ),
-              ),
-            ),
-          ),
-        ),
+        { style: { maxHeight: "360px", overflowY: "auto", paddingRight: "4px" } },
+        agents.map((a) => h(AgentRow, { key: a.id, a })),
       ),
 
-    // Expanded Recent Switches
     activeTab === "history" &&
       h(
         "div",
-        {
-          style: {
-            border: "1px solid var(--border, rgba(128,128,128,0.22))",
-            borderRadius: "8px",
-            maxHeight: "220px",
-            overflowY: "auto",
-            padding: "8px 10px",
-            display: "grid",
-            gap: "6px",
-            fontSize: "11px",
-          },
-        },
+        { style: { maxHeight: "320px", overflowY: "auto", paddingRight: "4px" } },
         history.length === 0
-          ? h(
-              "div",
-              { style: { color: "var(--muted-foreground, #6b7280)" } },
-              "No switches recorded yet.",
-            )
+          ? h(Muted, null, "No switches recorded yet.")
           : history.map((item, idx) =>
               h(
                 "div",
                 {
                   key: `${item.at}-${item.agentId}-${idx}`,
-                  style: {
-                    display: "grid",
-                    gap: "2px",
-                    paddingBottom: "6px",
-                    borderBottom:
-                      idx < history.length - 1
-                        ? "1px solid var(--border, rgba(128,128,128,0.12))"
-                        : "none",
-                  },
+                  style: { display: "grid", gap: "2px", padding: "7px 0", borderBottom: `1px solid ${BORDER}`, minWidth: 0 },
                 },
                 h(
                   "div",
-                  { style: { display: "flex", justifyContent: "space-between", gap: "8px" } },
-                  h(
-                    "strong",
-                    null,
-                    `${item.name}: ${shortAdapter(item.fromAdapter)}/${item.fromModel || "-"} -> ${shortAdapter(item.toAdapter)}/${item.toModel || "-"}`,
-                  ),
-                  h(
-                    "span",
-                    { title: item.at, style: { color: "var(--muted-foreground, #6b7280)" } },
-                    formatRelativeTime(item.at),
-                  ),
+                  { style: { display: "flex", justifyContent: "space-between", gap: "8px", fontSize: "12px" } },
+                  h("span", { style: { fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, item.name),
+                  h("span", { title: formatLocal(item.at), style: { color: MUTED, fontSize: "11px", whiteSpace: "nowrap" } }, formatAgo(item.at, now)),
                 ),
                 h(
                   "div",
-                  { style: { color: "var(--muted-foreground, #6b7280)" } },
-                  `${item.reason}${item.sessionReset ? " · session reset" : ""}`,
+                  { style: { color: MUTED } },
+                  h(Mono, null, `${modelRef(item.fromAdapter, item.fromModel)} → ${modelRef(item.toAdapter, item.toModel)}`),
                 ),
+                h(Muted, null, `${prettyReason(item.reason ?? "")}${item.sessionReset ? " · session reset" : ""}`),
               ),
             ),
       ),

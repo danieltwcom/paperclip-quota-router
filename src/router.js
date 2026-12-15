@@ -246,11 +246,46 @@ export async function inspectStatus({
 }
 
 const QUOTA_BUCKET_LABELS = [
-  ["gemini", "Gemini"],
-  ["codex", "Codex"],
-  ["claude_all", "Claude All"],
-  ["claude_fable", "Claude Fable"],
+  ["gemini", "Gemini", "Antigravity"],
+  ["codex", "Codex", "ChatGPT"],
+  ["claude_all", "Claude", "all models"],
+  ["claude_fable", "Claude Fable", null],
 ];
+
+const CLAUDE_INTERVAL_MS = 20 * 60_000;
+
+function plainWindows(windows) {
+  return Array.isArray(windows)
+    ? windows
+        .filter((w) => w && typeof w.key === "string")
+        .map((w) => ({
+          key: w.key,
+          usedPct: typeof w.usedPct === "number" ? w.usedPct : null,
+          resetAt: w.resetAt ?? null,
+          idle: Boolean(w.idle),
+        }))
+    : [];
+}
+
+/** When Claude was last read, when it will be read next, and any backoff or sign-in issue. */
+function claudeProbeStatus(probe, nowMs = Date.now()) {
+  if (!probe || typeof probe !== "object") return null;
+  const parse = (v) => (typeof v === "string" && Number.isFinite(Date.parse(v)) ? Date.parse(v) : null);
+  const lastAttempt = parse(probe.lastAttemptAt);
+  const backoff = parse(probe.backoffUntil);
+  const candidates = [lastAttempt !== null ? lastAttempt + CLAUDE_INTERVAL_MS : null, backoff].filter((v) => v !== null);
+  const next = candidates.length ? Math.max(...candidates) : null;
+  return {
+    lastReadingAt: probe.lastGood?.at ?? null,
+    lastAttemptAt: probe.lastAttemptAt ?? null,
+    nextCheckAt: next !== null ? new Date(Math.max(next, nowMs)).toISOString() : null,
+    backoffUntil: backoff !== null && backoff > nowMs ? probe.backoffUntil : null,
+    lastError: probe.lastError ?? null,
+    tokenRenewedAt: probe.tokenRenewedAt ?? null,
+    renewError: probe.renewError ?? null,
+    signInExpiresAt: probe.refreshTokenExpiresAt ?? null,
+  };
+}
 
 /**
  * Build a JSON-serializable snapshot for the Paperclip Dashboard Widget and plugin health view.
@@ -263,11 +298,17 @@ export function buildDashboardSnapshot({
   policyPath = DEFAULT_POLICY_PATH,
   meta = {},
 }) {
-  const quotaRows = QUOTA_BUCKET_LABELS.map(([key, label]) => {
+  const quotaRows = QUOTA_BUCKET_LABELS.map(([key, label, sublabel]) => {
     const q = quotas?.[key] ?? null;
     return {
       key,
       label,
+      sublabel,
+      windows: plainWindows(q?.windows),
+      details: q?.details ?? null,
+      cappedByAllPct: typeof q?.cappedByAllPct === "number" ? q.cappedByAllPct : null,
+      stale: Boolean(q?.stale),
+      readingAt: q?.readingAt ?? null,
       ok: Boolean(q?.ok),
       worstUsedPct: typeof q?.worstUsedPct === "number" ? q.worstUsedPct : null,
       fiveHourUsedPct: typeof q?.fiveHourUsedPct === "number" ? q.fiveHourUsedPct : null,
@@ -378,9 +419,25 @@ export function buildDashboardSnapshot({
     };
   });
 
+  // Newest first; skip no-op entries (same adapter and model before and after).
   const history = Array.isArray(savedState?.history)
-    ? [...savedState.history].reverse().slice(0, 15)
+    ? [...savedState.history]
+        .reverse()
+        .filter((item) => item && !(item.fromModel && item.fromAdapter === item.toAdapter && item.fromModel === item.toModel))
+        .slice(0, 15)
     : [];
+
+  // Paperclip agents the policy does not cover: the router never moves them.
+  const managedIds = new Set((policy?.agents ?? []).map((a) => a.id));
+  const unmanaged = [...agentsById.values()]
+    .filter((a) => a && !managedIds.has(a.id) && a.status !== "terminated")
+    .map((a) => ({
+      id: a.id,
+      name: a.name,
+      status: a.status ?? "unknown",
+      adapterType: a.adapterType ?? null,
+      model: a.adapterConfig?.model ?? null,
+    }));
 
   return {
     ok: true,
@@ -396,6 +453,8 @@ export function buildDashboardSnapshot({
     },
     lastRunSummary: meta?.lastRunSummary ?? null,
     quotas: quotaRows,
+    claudeProbe: claudeProbeStatus(savedState?.claudeProbe),
+    unmanaged,
     agents: agentRows,
     summary: {
       total: agentRows.length,
