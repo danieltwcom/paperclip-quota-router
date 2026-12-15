@@ -179,7 +179,7 @@ async function reconcileUnlocked({
   const claudeProbe = snapshot.claudeProbe;
   if (!dryRun && snapshot.claudeProbed) {
     if (claudeProbe?.tokenRenewedAt === claudeProbe?.lastAttemptAt) {
-      await appendLog("CLAUDE TOKEN renewed via `claude auth status`", logPath);
+      await appendLog("CLAUDE TOKEN renewed (Claude Code refreshed its sign-in)", logPath);
     }
     if (claudeProbe?.renewError) {
       await appendLog(`CLAUDE TOKEN renewal failed: ${claudeProbe.renewError}`, logPath);

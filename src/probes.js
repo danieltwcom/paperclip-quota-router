@@ -482,16 +482,49 @@ export async function readClaudeCredentials(credPath = CLAUDE_CREDENTIALS_PATH) 
   };
 }
 
+/** Arguments for the smallest possible Claude Code call (no tools, no saved session). */
+export const CLAUDE_REFRESH_PROMPT_ARGS = [
+  "-p",
+  "Reply with the single word ok",
+  "--model",
+  "haiku",
+  "--max-turns",
+  "1",
+  "--tools",
+  "",
+  "--no-session-persistence",
+];
+
 /**
- * Ask Claude Code to renew its own OAuth token. `claude auth status` refreshes an
- * expired access token as a side effect and uses no model quota. The router never
- * refreshes the token itself, so Claude Code's refresh-token rotation is not disturbed.
+ * Ask Claude Code to renew its own OAuth token. The router never refreshes the
+ * token itself, so Claude Code's refresh-token rotation is not disturbed.
+ * 1. `claude auth status` (no model quota). Older Claude Code versions refresh
+ *    an expired token as a side effect; newer ones (2.1.3xx) do not.
+ * 2. If the token in the credentials file is still expired, run one tiny
+ *    prompt on the cheapest model, which makes Claude Code refresh it. This
+ *    costs a few tokens and is only needed when no Claude agent has run for
+ *    the token's lifetime (about 8 hours).
  */
-export async function renewClaudeToken(claudeCommand, runImpl = execFileAsync) {
+export async function renewClaudeToken(
+  claudeCommand,
+  runImpl = execFileAsync,
+  { credPath = CLAUDE_CREDENTIALS_PATH, nowMs = () => Date.now() } = {},
+) {
   if (!claudeCommand) return { ok: false, error: "no Claude CLI path configured (policy.commands.claude)" };
+  const fresh = async () => {
+    try {
+      const c = await readClaudeCredentials(credPath);
+      return Boolean(c.token) && (c.expiresAtMs === null || c.expiresAtMs - CLAUDE_TOKEN_RENEW_MARGIN_MS > nowMs());
+    } catch {
+      return false;
+    }
+  };
   try {
     await runImpl(claudeCommand, ["auth", "status"], { timeout: 60_000, windowsHide: true });
-    return { ok: true };
+    if (await fresh()) return { ok: true, method: "auth status" };
+    await runImpl(claudeCommand, CLAUDE_REFRESH_PROMPT_ARGS, { timeout: 120_000, windowsHide: true, cwd: os.tmpdir() });
+    if (await fresh()) return { ok: true, method: "prompt" };
+    return { ok: false, error: "Claude Code did not refresh its sign-in token; run `claude auth login`" };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
   }
@@ -520,7 +553,7 @@ export async function probeClaudeQuota({
   credPath = CLAUDE_CREDENTIALS_PATH,
   fetchImpl = fetch,
   claudeCommand = null,
-  renew = (cmd) => renewClaudeToken(cmd),
+  renew = (cmd) => renewClaudeToken(cmd, execFileAsync, { credPath }),
   nowMs = Date.now(),
 } = {}) {
   let tokenRenewed = false;
