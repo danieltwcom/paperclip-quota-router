@@ -146,14 +146,48 @@ test("without a Claude CLI path the probe behaves as before (no renewal attempt)
   }
 });
 
-test("renewClaudeToken runs `<claude> auth status` and reports failures", async () => {
+test("renewClaudeToken: auth status is enough when it refreshes the token", async () => {
+  const creds = tempCreds({ expiresAt: T0 - MIN });
   const seen = [];
-  const ok = await renewClaudeToken("C:/x/claude.exe", async (cmd, args) => { seen.push([cmd, ...args]); return { stdout: "{}" }; });
-  assert.equal(ok.ok, true);
+  const ok = await renewClaudeToken(
+    "C:/x/claude.exe",
+    async (cmd, args) => {
+      seen.push([cmd, ...args]);
+      creds.write({ accessToken: "new", expiresAt: T0 + 8 * 60 * MIN });
+      return { stdout: "{}" };
+    },
+    { credPath: creds.file, nowMs: () => T0 },
+  );
+  assert.deepEqual(ok, { ok: true, method: "auth status" });
   assert.deepEqual(seen, [["C:/x/claude.exe", "auth", "status"]]);
-  const bad = await renewClaudeToken("claude", async () => { throw new Error("timed out"); });
-  assert.deepEqual(bad, { ok: false, error: "timed out" });
+  creds.cleanup();
+});
+
+test("renewClaudeToken: falls back to one tiny prompt when auth status leaves the token expired", async () => {
+  const creds = tempCreds({ expiresAt: T0 - MIN });
+  const seen = [];
+  const ok = await renewClaudeToken(
+    "claude",
+    async (cmd, args) => {
+      seen.push(args.slice(0, 2).join(" "));
+      if (args[0] === "-p") creds.write({ accessToken: "new", expiresAt: T0 + 8 * 60 * MIN });
+      return { stdout: "ok" };
+    },
+    { credPath: creds.file, nowMs: () => T0 },
+  );
+  assert.deepEqual(ok, { ok: true, method: "prompt" });
+  assert.deepEqual(seen, ["auth status", "-p Reply with the single word ok"]);
+
+  // Neither refreshes it: report failure instead of claiming a renewal.
+  const stuck = tempCreds({ expiresAt: T0 - MIN });
+  const bad = await renewClaudeToken("claude", async () => ({ stdout: "" }), { credPath: stuck.file, nowMs: () => T0 });
+  assert.equal(bad.ok, false);
+  assert.match(bad.error, /claude auth login/);
+  const err = await renewClaudeToken("claude", async () => { throw new Error("timed out"); }, { credPath: stuck.file, nowMs: () => T0 });
+  assert.deepEqual(err, { ok: false, error: "timed out" });
   assert.equal((await renewClaudeToken(null)).ok, false);
+  creds.cleanup();
+  stuck.cleanup();
 });
 
 test("the gate records token renewals and the sign-in expiry", async () => {
