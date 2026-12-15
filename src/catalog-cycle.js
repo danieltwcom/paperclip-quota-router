@@ -31,6 +31,10 @@ import {
   modelKey,
   validateModelTable,
 } from "./catalog.js";
+import { mergeModelLists, readProviderModelLists } from "./provider-sources.js";
+
+/** Bumped when discovery gains a source; the first scan after a bump only records a baseline. */
+export const DISCOVERY_SOURCES_VERSION = 2;
 
 const HOUR = 3600_000;
 const QUOTA_RE = /quota|429|rate[_\s-]?limit|resource[_\s]exhausted|usage[_\s]+limit|limit[_\s]+reached|too\s+many\s+requests/i;
@@ -144,7 +148,13 @@ export function parseCodexTokens(text) {
 // Discovery
 // ---------------------------------------------------------------------------
 
-export async function discoverModels({ baseUrl, companyId, fetchImpl = fetch }) {
+export async function discoverModels({
+  baseUrl,
+  companyId,
+  commands = {},
+  fetchImpl = fetch,
+  providerLists = readProviderModelLists,
+}) {
   const available = {};
   const errors = [];
   for (const provider of PROVIDERS) {
@@ -159,10 +169,49 @@ export async function discoverModels({ baseUrl, companyId, fetchImpl = fetch }) 
         .map((m) => (typeof m === "string" ? m : m?.id))
         .filter((id) => typeof id === "string" && id && id !== "auto");
     } catch (err) {
-      errors.push(`${provider}: ${err?.message ?? err}`);
+      errors.push(`${provider} (Paperclip): ${err?.message ?? err}`);
     }
   }
-  return { available, errors };
+  // Second source: the providers themselves (no tokens), so new releases show up
+  // before Paperclip lists them.
+  let provider = { lists: {}, errors: [], codexCacheAt: null };
+  try {
+    provider = await providerLists({ commands });
+  } catch (err) {
+    provider.errors.push(String(err?.message ?? err));
+  }
+  const merged = mergeModelLists(available, provider.lists);
+  return {
+    available: merged.available,
+    providerOnly: merged.providerOnly,
+    errors: [...errors, ...provider.errors],
+    codexCacheAt: provider.codexCacheAt,
+  };
+}
+
+/** Apply a discovery result to the catalog state. Returns { catalog, fresh, gone }. */
+export function recordDiscovery(catalog, found, models, nowMs = Date.now()) {
+  // A new source means many "new" ids at once: record a baseline instead of flagging them.
+  const baseline = catalog.sourcesVersion !== DISCOVERY_SOURCES_VERSION;
+  const diff = diffDiscovery({ seen: baseline ? null : catalog.seen, available: found.available, models });
+  const advised = new Set(catalog.advisedKeys ?? []);
+  const fresh = diff.newModels.filter((m) => !advised.has(`${m.provider}:${m.id}`));
+  const next = {
+    ...catalog,
+    sourcesVersion: DISCOVERY_SOURCES_VERSION,
+    seen: { ...(baseline ? {} : (catalog.seen ?? {})), ...found.available },
+    available: found.available,
+    providerOnly: found.providerOnly ?? [],
+    codexCacheAt: found.codexCacheAt ?? null,
+    scannedAt: new Date(nowMs).toISOString(),
+    newModels: [...(catalog.newModels ?? []).filter((m) => !advised.has(`${m.provider}:${m.id}`)), ...fresh].filter(
+      (m, i, arr) => arr.findIndex((x) => x.provider === m.provider && x.id === m.id) === i,
+    ),
+    goneModels: diff.goneModels,
+    notListed: diff.notListed,
+    lastError: found.errors?.length ? `discovery: ${found.errors.join("; ")}` : catalog.lastError,
+  };
+  return { catalog: next, fresh, gone: diff.goneModels, baseline };
 }
 
 /**
@@ -759,26 +808,17 @@ export async function runCatalogCycle({ policy, policyPath, catalog: catalogIn, 
     const lastScan = Date.parse(catalog.scannedAt ?? "");
     let hasNewModels = false;
     if (!Number.isFinite(lastScan) || nowMs - lastScan >= settings.scanIntervalHours * HOUR) {
-      const found = await deps.discover({ baseUrl: policy.paperclipBaseUrl, companyId: policy.companyId });
+      const found = await deps.discover({ baseUrl: policy.paperclipBaseUrl, companyId: policy.companyId, commands: policy.commands });
       if (Object.keys(found.available).length) {
-        const diff = diffDiscovery({ seen: catalog.seen, available: found.available, models: policy.models });
-        const advised = new Set(catalog.advisedKeys ?? []);
-        const fresh = diff.newModels.filter((m) => !advised.has(`${m.provider}:${m.id}`));
-        catalog = {
-          ...catalog,
-          seen: { ...(catalog.seen ?? {}), ...found.available },
-          available: found.available,
-          scannedAt: iso(nowMs),
-          newModels: [...(catalog.newModels ?? []).filter((m) => !advised.has(`${m.provider}:${m.id}`)), ...fresh]
-            .filter((m, i, arr) => arr.findIndex((x) => x.provider === m.provider && x.id === m.id) === i),
-          goneModels: diff.goneModels,
-          notListed: diff.notListed,
-        };
-        hasNewModels = fresh.length > 0;
-        if (fresh.length) await log(`new models offered: ${fresh.map((m) => `${m.provider}:${m.id}`).join(", ")}`);
-        if (diff.goneModels.length) await log(`models no longer offered: ${diff.goneModels.map((m) => `${m.provider}:${m.id}`).join(", ")}`);
+        const rec = recordDiscovery(catalog, found, policy.models, nowMs);
+        catalog = rec.catalog;
+        hasNewModels = rec.fresh.length > 0;
+        if (rec.baseline) await log(`model lists recorded from Paperclip and the providers (${found.providerOnly?.length ?? 0} not yet in Paperclip)`);
+        if (rec.fresh.length) await log(`new models offered: ${rec.fresh.map((m) => `${m.provider}:${m.id}`).join(", ")}`);
+        if (rec.gone.length) await log(`models no longer offered: ${rec.gone.map((m) => `${m.provider}:${m.id}`).join(", ")}`);
+      } else if (found.errors.length) {
+        catalog.lastError = `discovery: ${found.errors.join("; ")}`;
       }
-      if (found.errors.length) catalog.lastError = `discovery: ${found.errors.join("; ")}`;
     }
 
     // AI analysis when due.

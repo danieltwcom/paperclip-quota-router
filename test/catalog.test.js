@@ -297,7 +297,7 @@ test("manual mode: AI suggestion waits; approve writes the table with a backup a
   const agents = policy.agents.map((a) => ({ id: a.id, name: a.name, status: "idle" }));
   const agentsById = new Map(agents.map((a) => [a.id, a]));
   // First scan just records what exists.
-  let cycle = await runCatalogCycle({ policy, policyPath: tmp.file, catalog: { seen: { codex: ["gpt-6.3-astra"] } }, agents: [], agentsById, runs: [], quotas: {}, deps, nowMs: NOW });
+  let cycle = await runCatalogCycle({ policy, policyPath: tmp.file, catalog: { sourcesVersion: 2, seen: { codex: ["gpt-6.3-astra"] } }, agents: [], agentsById, runs: [], quotas: {}, deps, nowMs: NOW });
   const pending = cycle.catalog.suggestions.at(-1);
   assert.equal(pending.status, "pending", "manual mode never applies by itself");
   assert.deepEqual(smokeCalls, ["codex:gpt-6.4-astra"]);
@@ -329,7 +329,7 @@ test("auto mode applies table-only suggestions, but fallback-strategy changes st
   });
   const auto = { ...base, catalog: { ...base.catalog, mode: "auto" } };
   const runs = { agents: [], agentsById: new Map(), runs: [], quotas: {} };
-  const seen = { seen: { codex: ["gpt-6.3-astra"] } };
+  const seen = { sourcesVersion: 2, seen: { codex: ["gpt-6.3-astra"] } };
 
   const c1 = await runCatalogCycle({ policy: auto, policyPath: "x", catalog: seen, ...runs, deps: make([{ op: "add", provider: "codex", model: "gpt-6.4-astra", rank: 1, reason: "" }]), nowMs: NOW });
   assert.equal(c1.catalog.suggestions.at(-1).status, "applied");
@@ -359,11 +359,11 @@ test("AI analysis respects its trigger: manual never runs on its own, schedule r
   };
   const ctx = { policyPath: "x", agents: [], agentsById: new Map(), runs: [], quotas: {}, deps };
   const manual = { ...base, catalog: { ...base.catalog, advisor: { trigger: "manual" } } };
-  await runCatalogCycle({ policy: manual, catalog: { seen: { codex: ["gpt-6.3-astra"] } }, ...ctx, nowMs: NOW });
+  await runCatalogCycle({ policy: manual, catalog: { sourcesVersion: 2, seen: { codex: ["gpt-6.3-astra"] } }, ...ctx, nowMs: NOW });
   assert.equal(calls, 0, "manual: discovery may find models, but no AI tokens are spent");
 
   const sched = { ...base, catalog: { ...base.catalog, advisor: { trigger: "schedule", everyHours: 12 } } };
-  const c1 = await runCatalogCycle({ policy: sched, catalog: { seen: { codex: ["gpt-6.3-astra", "brand-new"] } }, ...ctx, nowMs: NOW });
+  const c1 = await runCatalogCycle({ policy: sched, catalog: { sourcesVersion: 2, seen: { codex: ["gpt-6.3-astra", "brand-new"] } }, ...ctx, nowMs: NOW });
   assert.equal(calls, 1);
   await runCatalogCycle({ policy: sched, catalog: { ...c1.catalog, scannedAt: new Date(NOW).toISOString() }, ...ctx, nowMs: NOW + 2 * HOUR });
   assert.equal(calls, 1, "not again within 12 hours");

@@ -139,7 +139,7 @@ Instead of writing a fallback chain for every agent, `policy.json` can hold one 
 | `mode` | `"manual"` | `manual`: suggestions wait for approval on the dashboard. `auto`: tested model-table changes apply by themselves. Fallback-strategy (role group) changes **always** wait for approval |
 | `autoEnroll` | `true` | Add Paperclip agents missing from the policy, keeping their current model; flagged "auto-added" for review |
 | `enrollGroupByProvider` | codex→codex_throughput, gemini→gemini_core, claude→claude_frontier | Group for auto-added agents |
-| `scanIntervalHours` | `6` | How often to list the models each Paperclip adapter offers (no AI, no tokens) |
+| `scanIntervalHours` | `6` | How often to list available models (no AI, no tokens). Sources: each Paperclip adapter's list, plus the providers directly — Anthropic `GET /v1/models` with the Claude Code sign-in, the Codex CLI's `~/.codex/models_cache.json`, and `agy models`. Models only the provider offers are labelled "not yet in Paperclip" |
 | `advisor.trigger` | `"new_models"` | When AI analysis runs: `manual` (dashboard button only), `new_models`, or `schedule` (every `advisor.everyHours`) |
 | `advisor.model` | `gpt-6-luna` | Cheap model run through `codex exec`; tokens per run are recorded and shown |
 | `protectedModels` | `[]` | Models suggestions may never retire, hold or re-rank |

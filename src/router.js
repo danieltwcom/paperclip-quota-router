@@ -26,6 +26,7 @@ import {
   updateSettings,
   advanceRollout,
   diffDiscovery,
+  recordDiscovery,
 } from "./catalog-cycle.js";
 
 // One router operation at a time in this process (reconcile and dashboard actions
@@ -614,21 +615,10 @@ export function runCatalogAction(kind, params = {}, {
         nextPolicy = await acceptEnrolled({ policy, policyPath, agentId: params.agentId, roleGroup: params.roleGroup ?? null, save: deps.save });
         break;
       case "scan": {
-        const found = await deps.discover({ baseUrl: policy.paperclipBaseUrl, companyId: policy.companyId });
-        const diff = diffDiscovery({ seen: catalog.seen, available: found.available, models: policy.models });
-        catalog = {
-          ...catalog,
-          seen: { ...(catalog.seen ?? {}), ...found.available },
-          available: found.available,
-          scannedAt: new Date().toISOString(),
-          newModels: [...(catalog.newModels ?? []), ...diff.newModels].filter(
-            (m, i, arr) => arr.findIndex((x) => x.provider === m.provider && x.id === m.id) === i,
-          ),
-          goneModels: diff.goneModels,
-          notListed: diff.notListed,
-          lastError: found.errors.length ? `discovery: ${found.errors.join("; ")}` : null,
-        };
-        result = { newModels: diff.newModels, goneModels: diff.goneModels };
+        const found = await deps.discover({ baseUrl: policy.paperclipBaseUrl, companyId: policy.companyId, commands: policy.commands });
+        const rec = recordDiscovery(catalog, found, policy.models);
+        catalog = rec.catalog;
+        result = { newModels: rec.fresh, goneModels: rec.gone, providerOnly: found.providerOnly ?? [], baseline: rec.baseline };
         break;
       }
       case "estimate": {
@@ -691,6 +681,8 @@ export function buildCatalogView(policy, catalogState, agentsById = new Map()) {
       newModels: catalog.newModels,
       goneModels: catalog.goneModels,
       notListed: catalog.notListed,
+      providerOnly: catalog.providerOnly ?? [],
+      codexCacheAt: catalog.codexCacheAt ?? null,
     },
     suggestions: [...catalog.suggestions].reverse().slice(0, 10).map((s) => ({
       id: s.id,

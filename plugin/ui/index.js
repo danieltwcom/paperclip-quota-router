@@ -713,7 +713,10 @@ function ModelsPanel({ catalog, now, busy, act }) {
         [
           catalog.discovery.scannedAt ? `Models scanned ${formatAgo(catalog.discovery.scannedAt, now)}` : "Not scanned yet",
           catalog.discovery.newModels.length ? `new: ${catalog.discovery.newModels.map((m) => m.id).join(", ")}` : null,
-          catalog.discovery.notListed.length ? `in the table but not in Paperclip's list: ${catalog.discovery.notListed.map((m) => m.id).join(", ")}` : null,
+          catalog.discovery.notListed.length ? `in the table but offered by neither Paperclip nor the provider: ${catalog.discovery.notListed.map((m) => m.id).join(", ")}` : null,
+          catalog.discovery.providerOnly?.length
+            ? `from the provider, not yet in Paperclip: ${catalog.discovery.providerOnly.map((m) => m.id).join(", ")}`
+            : null,
         ]
           .filter(Boolean)
           .join(" · "),
