@@ -5,10 +5,10 @@
 const manifest = {
   id: "doubledlab.quota-router",
   apiVersion: 1,
-  version: "1.1.0",
+  version: "1.2.0",
   displayName: "Quota Router",
   description:
-    "3-subscription quality-first quota monitor and auto-failover controller for Claude, Codex, and Gemini agents.",
+    "3-subscription quality-first quota monitor and auto-failover controller for Claude, Codex, and Gemini agents, with a model ranking table, AI-assisted model suggestions and safe canary rollouts.",
   author: "DoubleD Lab",
   categories: ["automation", "ui"],
   minimumHostVersion: "2026.1207.0",

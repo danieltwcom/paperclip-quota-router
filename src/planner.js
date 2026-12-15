@@ -273,7 +273,8 @@ export function buildCleanAdapterConfig({ currentConfig = {}, profile, commands,
   }
 
   if (profile.adapterType === "claude_local") {
-    if (!CLAUDE_CLI_MODELS.has(profile.model)) {
+    // Models come from the table (and discovery) now; accept any claude-* id.
+    if (!CLAUDE_CLI_MODELS.has(profile.model) && !/^claude-[a-z0-9.-]+$/i.test(profile.model)) {
       throw new Error(`Unsupported claude_local model in policy: ${profile.model}`);
     }
     return {

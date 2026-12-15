@@ -106,6 +106,56 @@ Once installed and `ready`:
 
 ---
 
+## Model Ranking Table (policy v2)
+
+Instead of writing a fallback chain for every agent, `policy.json` can hold one **models table** and a few **role groups**. Every agent's chain is generated from them, so a new model release is a one-row edit.
+
+```jsonc
+"models": [
+  { "id": "claude-fable-5-2", "provider": "claude", "rank": 1, "status": "active" },
+  { "id": "gpt-6.3-astra",    "provider": "codex",  "rank": 1, "status": "active" },
+  { "id": "gemini-pro-orchestrator-neon", "provider": "gemini", "rank": 1, "status": "active", "groups": ["orchestrator"] },
+  { "id": "gemini-4-neon-xhigh", "provider": "gemini", "rank": 1, "status": "active" }
+],
+"roleGroups": {
+  "codex_throughput": { "ranks": { "1": ["codex", "claude", "gemini"], "2": ["codex", "claude", "gemini"] }, "softShiftPeak": true }
+},
+"agents": [
+  { "id": "…", "name": "QA Engineer", "roleGroup": "codex_throughput" },
+  { "id": "…", "name": "CEO", "roleGroup": "orchestrator", "overrides": { "gemini-pro-orchestrator-neon": { "swarmMode": "on_demand" } } }
+]
+```
+
+- **Chain = for each rank, for each provider in the group's order, the best active model of that provider at that rank.** Rows with `groups` are only used by those groups (and preferred there).
+- `pin` on an agent forces its first model; `overrides` adjusts one model's profile for one agent.
+- Statuses: `active`, `on_hold` (set by an automatic rollback), `retired`.
+- **Migrate an existing policy:** `npm run migrate-policy` shows the table it would create and proves every agent's chain is identical; `npm run migrate-policy -- --write` saves it (old file backed up to `config/backups/`).
+
+### Automation (`"catalog"` block)
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `enabled` | `true` | Off switch for scans, AI analysis and rollouts |
+| `mode` | `"manual"` | `manual`: suggestions wait for approval on the dashboard. `auto`: tested model-table changes apply by themselves. Fallback-strategy (role group) changes **always** wait for approval |
+| `autoEnroll` | `true` | Add Paperclip agents missing from the policy, keeping their current model; flagged "auto-added" for review |
+| `enrollGroupByProvider` | codex→codex_throughput, gemini→gemini_core, claude→claude_frontier | Group for auto-added agents |
+| `scanIntervalHours` | `6` | How often to list the models each Paperclip adapter offers (no AI, no tokens) |
+| `advisor.trigger` | `"new_models"` | When AI analysis runs: `manual` (dashboard button only), `new_models`, or `schedule` (every `advisor.everyHours`) |
+| `advisor.model` | `gpt-6-luna` | Cheap model run through `codex exec`; tokens per run are recorded and shown |
+| `protectedModels` | `[]` | Models suggestions may never retire, hold or re-rank |
+| `keepOnModel` | `{}` | `{ "claude-fable-5-2": ["<agent id>"] }`: suggestions may never move these agents' first choice off that model (usage-limit failover still applies) |
+| `rollout` | canary 3 runs / 24 h, 3 switches per check, rollback after 2 failures in 5 runs | Rollout guardrails |
+
+### Guardrails
+
+1. **Smoke test:** a model can only enter the table after a one-line prompt through the real CLI (`codex exec`, `claude -p`, `agy --print`) replies OK.
+2. **Hard rules:** every role group keeps a model at every rank it lists; pinned and protected models stay; malformed rows are rejected.
+3. **Canary rollout:** one idle agent per affected group moves first; the rest follow (a few per check, idle only) after clean runs. Agents not yet let through keep their old chain.
+4. **Automatic rollback:** if a moved agent fails 2 of its last 5 runs (quota errors excluded), the old table is restored and the new model is put `on_hold`.
+5. **Audit + undo:** every change is logged with its before/after table; "Undo last change" restores the previous table.
+
+The dashboard widget's **Models** tab shows the table, role groups, pending suggestions (with the agents each would change), rollout progress, the change history, AI run token usage, and the mode / trigger / off switches.
+
 ## Policy Configuration Reference
 
 Each agent in `config/policy.json` defines an ordered `profiles` list with explicit `qualityRank` tiers:
