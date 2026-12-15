@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { fetchAgents, fetchRecentRuns, patchAgent, resetAgentSession } from "./paperclip.js";
-import { buildCleanAdapterConfig, profileMatchesAgent, selectProfileForAgent } from "./planner.js";
+import { agentTier, buildCleanAdapterConfig, profileMatchesAgent, PRIORITY_TIERS, selectProfileForAgent, tierThresholds } from "./planner.js";
 import { signInExpiryWarning } from "./claude-gate.js";
 import { collectQuotaSnapshotWithState } from "./probes.js";
 import { catalogSettings, expandPolicy, isCatalogPolicy } from "./catalog.js";
@@ -223,7 +223,12 @@ async function reconcileUnlocked({
   const nextAgentProfiles = { ...(prevState.agentProfiles || {}) };
   const nextHistory = Array.isArray(prevState.history) ? [...prevState.history] : [];
 
-  for (const agentPolicy of policy.agents) {
+  // Critical agents are placed first, flexible ones last, so scarce peers go to critical roles.
+  const tierRank = { critical: 0, standard: 1, flexible: 2 };
+  const orderedAgents = [...policy.agents].sort(
+    (a, b) => tierRank[agentTier(a, policy.roleGroups)] - tierRank[agentTier(b, policy.roleGroups)],
+  );
+  for (const agentPolicy of orderedAgents) {
     const currentAgent = agentsById.get(agentPolicy.id);
     if (!currentAgent) {
       decisions.push({
@@ -241,7 +246,7 @@ async function reconcileUnlocked({
       agentPolicy,
       currentAgent,
       quotas,
-      thresholds: policy.thresholds,
+      thresholds: tierThresholds(policy.thresholds, agentTier(agentPolicy, policy.roleGroups), rawPolicy.priorities),
       previousState: prevState.agentProfiles?.[agentPolicy.id] ?? null,
       commands: policy.commands,
       cwd: policy.cwd,
@@ -563,6 +568,7 @@ export function buildDashboardSnapshot({
       missing: false,
       autoAdded: agentPolicy.autoAdded ?? null,
       pinned: agentPolicy.pin ?? null,
+      priority: agentTier(agentPolicy, policy.roleGroups),
     };
   });
 
@@ -691,6 +697,20 @@ export function runCatalogAction(kind, params = {}, {
         nextPolicy = await updateSettings({ policy, policyPath, patch: params, save: deps.save });
         await deps.log(`CATALOG settings changed: ${JSON.stringify(params)}`);
         break;
+      case "set-priority": {
+        if (!PRIORITY_TIERS.includes(params.priority)) throw new Error(`priority must be one of ${PRIORITY_TIERS.join(", ")}`);
+        const idx = policy.agents.findIndex((a) => a.id === params.agentId);
+        if (idx < 0) throw new Error("Agent not in policy");
+        const agents = [...policy.agents];
+        const entry = { ...agents[idx] };
+        if (params.priority === "standard") delete entry.priority;
+        else entry.priority = params.priority;
+        agents[idx] = entry;
+        nextPolicy = { ...policy, agents };
+        await deps.save(nextPolicy, policyPath);
+        await deps.log(`PRIORITY ${entry.name} set to ${params.priority}`);
+        break;
+      }
       case "accept-agent":
         nextPolicy = await acceptEnrolled({ policy, policyPath, agentId: params.agentId, roleGroup: params.roleGroup ?? null, save: deps.save });
         break;

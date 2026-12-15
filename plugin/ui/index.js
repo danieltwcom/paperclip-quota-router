@@ -420,7 +420,13 @@ function routeBadge(a) {
   return h(Badge, { tone: "ok" }, "Peak");
 }
 
-function AgentRow({ a, showReason = true }) {
+const TIER_HELP = {
+  critical: "Critical: keeps its best model under pressure; leaves only at the hard limit",
+  standard: "Standard: normal routing",
+  flexible: "Flexible: gives way early (pool treated as full at 80%) so critical roles keep top models",
+};
+
+function AgentRow({ a, showReason = true, onSetPriority = null, busy = false }) {
   const moved = a.isFailover || a.isDowngrade;
   return h(
     "div",
@@ -450,8 +456,29 @@ function AgentRow({ a, showReason = true }) {
         ),
         a.deferred && h(Badge, { tone: "info", title: "Running now; the switch waits until it is idle" }, "waiting for idle"),
         a.autoAdded && h(Badge, { tone: "warn", title: "Added by the router; review it in the Models tab" }, "auto-added"),
+        !onSetPriority && a.priority === "critical" && h(Badge, { tone: "info", title: TIER_HELP.critical }, "critical"),
+        !onSetPriority && a.priority === "flexible" && h(Badge, { tone: "muted", title: TIER_HELP.flexible }, "flexible"),
       ),
-      routeBadge(a),
+      h(
+        "span",
+        { style: { display: "inline-flex", alignItems: "center", gap: "6px", flex: "none" } },
+        onSetPriority &&
+          h(
+            "span",
+            { title: TIER_HELP[a.priority ?? "standard"] },
+            h(Select, {
+              value: a.priority ?? "standard",
+              disabled: busy,
+              onChange: (v) => onSetPriority(a.id, v),
+              options: [
+                ["critical", "Critical"],
+                ["standard", "Standard"],
+                ["flexible", "Flexible"],
+              ],
+            }),
+          ),
+        routeBadge(a),
+      ),
     ),
     !a.missing &&
       h(
@@ -1116,6 +1143,11 @@ export function QuotaRouterDashboardWidget({ context }) {
             ? `failover spreads by headroom, max ${Math.round((snapshot.balance.maxShare ?? 0.6) * 100)}% per provider`
             : "failover follows the fixed provider order",
           snapshot?.alertsEnabled === false ? "inbox alerts off" : "alerts go to your Paperclip inbox",
+          (() => {
+            const c = agents.filter((a) => a.priority === "critical").length;
+            const f = agents.filter((a) => a.priority === "flexible").length;
+            return c || f ? `${c} critical, ${f} flexible` : "no priority tiers set";
+          })(),
         ].join(" · "),
       ),
       unmanaged.length > 0 &&
@@ -1208,7 +1240,15 @@ export function QuotaRouterDashboardWidget({ context }) {
       h(
         "div",
         { style: { maxHeight: "360px", overflowY: "auto", paddingRight: "4px" } },
-        agents.map((a) => h(AgentRow, { key: a.id, a })),
+        h(Muted, { style: { paddingBottom: "4px" } }, "Priority: critical roles keep their best model under pressure; flexible roles give way first. Changes save to policy.json."),
+        agents.map((a) =>
+          h(AgentRow, {
+            key: a.id,
+            a,
+            busy: busyAction !== null,
+            onSetPriority: snapshot?.catalog ? (agentId, priority) => actCatalog("set-priority", { agentId, priority }) : null,
+          }),
+        ),
       ),
 
     activeTab === "models" && h(ModelsPanel, { catalog: snapshot?.catalog ?? null, now, busy: busyAction, act: actCatalog }),
