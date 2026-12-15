@@ -94,6 +94,34 @@ async function cmdDaemon() {
   await appendLog("Quota router daemon stopped");
 }
 
+async function cmdMigratePolicy(write) {
+  const { DEFAULT_POLICY_PATH, loadPolicy } = await import("./router.js");
+  const { migrateLegacyPolicy, chainsEqual, isCatalogPolicy } = await import("./catalog.js");
+  const { savePolicy } = await import("./catalog-cycle.js");
+  const policyPath = process.env.QUOTA_ROUTER_POLICY || DEFAULT_POLICY_PATH;
+  const legacy = await loadPolicy(policyPath);
+  if (isCatalogPolicy(legacy)) {
+    console.log("policy.json already has a models table; nothing to do.");
+    return;
+  }
+  const { policy, mismatches } = migrateLegacyPolicy(legacy);
+  const check = chainsEqual(legacy, policy);
+  console.log(`Models: ${policy.models.length}, role groups: ${Object.keys(policy.roleGroups).length}, agents: ${policy.agents.length}`);
+  for (const m of policy.models) console.log(`  rank ${m.rank}  ${m.provider.padEnd(6)} ${m.id}${m.groups ? ` (only for ${m.groups.join(", ")})` : ""}`);
+  if (mismatches.length) console.log(`Kept explicit chains for: ${mismatches.join(", ")}`);
+  if (!check.equal) {
+    console.error(`Generated chains differ for: ${check.diffs.join(", ")}. Not writing.`);
+    process.exit(1);
+  }
+  console.log("Every agent's generated fallback chain is identical to its current one.");
+  if (!write) {
+    console.log("Dry run only. Re-run with --write to save (a backup goes to config/backups/).");
+    return;
+  }
+  await savePolicy(policy, policyPath);
+  console.log(`Saved ${policyPath}`);
+}
+
 const args = process.argv.slice(2);
 const sub = args[0] || "status";
 const dryRun = args.includes("--dry-run");
@@ -104,7 +132,9 @@ if (sub === "status") {
   await cmdOnce(dryRun);
 } else if (sub === "daemon") {
   await cmdDaemon();
+} else if (sub === "migrate-policy") {
+  await cmdMigratePolicy(args.includes("--write"));
 } else {
-  console.error("Usage: node src/cli.js [status|once [--dry-run]|daemon]");
+  console.error("Usage: node src/cli.js [status|once [--dry-run]|daemon|migrate-policy [--write]]");
   process.exit(1);
 }

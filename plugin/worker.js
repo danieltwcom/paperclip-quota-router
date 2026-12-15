@@ -8,6 +8,7 @@ import {
   inspectStatus,
   loadPolicy,
   loadState,
+  runCatalogAction,
   runReconcileOnce,
 } from "../src/router.js";
 
@@ -50,6 +51,7 @@ export function createQuotaRouterPlugin(deps = {}) {
     loadPolicy: deps.loadPolicy ?? loadPolicy,
     loadState: deps.loadState ?? loadState,
     runReconcileOnce: deps.runReconcileOnce ?? runReconcileOnce,
+    runCatalogAction: deps.runCatalogAction ?? runCatalogAction,
     defaultPolicyPath: deps.defaultPolicyPath ?? DEFAULT_POLICY_PATH,
   };
 
@@ -384,6 +386,20 @@ export function createQuotaRouterPlugin(deps = {}) {
             items,
           },
         };
+      });
+
+      // Models table actions from the dashboard: approve, reject, undo, rollback,
+      // promote, settings, accept-agent, analyze, scan, estimate.
+      ctx.actions.register("catalog", async (params) => {
+        const { kind, ...rest } = params ?? {};
+        const policyPath = resolvePolicyPath();
+        const out = await api.runCatalogAction(kind, rest, { policyPath });
+        cachedInspect = null;
+        if (["approve", "undo", "rollback", "promote", "accept-agent"].includes(kind)) {
+          scheduleDebouncedReconcile(`catalog:${kind}`, 500);
+        }
+        const snapshot = await getSnapshot({ fresh: false });
+        return { snapshot, result: out?.result ?? null };
       });
 
       ctx.actions.register("reconcile", async () => {

@@ -406,6 +406,7 @@ function AgentRow({ a, showReason = true }) {
           a.name,
         ),
         a.deferred && h(Badge, { tone: "info", title: "Running now; the switch waits until it is idle" }, "waiting for idle"),
+        a.autoAdded && h(Badge, { tone: "warn", title: "Added by the router; review it in the Models tab" }, "auto-added"),
       ),
       routeBadge(a),
     ),
@@ -423,6 +424,354 @@ function AgentRow({ a, showReason = true }) {
 }
 
 // ---------------------------------------------------------------------------
+// Models tab: ranking table, AI suggestions, rollout, history
+// ---------------------------------------------------------------------------
+
+const PROVIDER_LABELS = { claude: "Claude", codex: "Codex", gemini: "Gemini" };
+
+function describeChange(c) {
+  if (c.op === "set_group_order") return `${c.group}, rank ${c.rank}: try ${c.providers.map((p) => PROVIDER_LABELS[p] ?? p).join(" → ")}`;
+  if (c.op === "add") return `Add ${c.model} (${PROVIDER_LABELS[c.provider] ?? c.provider}) at rank ${c.rank}`;
+  if (c.op === "rerank") return `Move ${c.model} to rank ${c.rank}`;
+  if (c.op === "retire") return `Retire ${c.model}`;
+  if (c.op === "hold") return `Put ${c.model} on hold`;
+  if (c.op === "activate") return `Re-activate ${c.model}`;
+  return `${c.op} ${c.model ?? ""}`;
+}
+
+function Select({ value, onChange, options, disabled }) {
+  return h(
+    "select",
+    {
+      value,
+      disabled,
+      onChange: (e) => onChange(e.target.value),
+      style: {
+        fontSize: "12px",
+        padding: "3px 6px",
+        borderRadius: "6px",
+        border: `1px solid ${BORDER}`,
+        backgroundColor: "transparent",
+        color: "var(--foreground, inherit)",
+      },
+    },
+    options.map(([v, label]) => h("option", { key: v, value: v }, label)),
+  );
+}
+
+function ModelsPanel({ catalog, now, busy, act }) {
+  const [hours, setHours] = useState(null);
+  const [estimate, setEstimate] = useState(null);
+
+  if (!catalog) {
+    return h(
+      Panel,
+      null,
+      h("div", { style: { fontSize: "12px", fontWeight: 600 } }, "No models table yet"),
+      h(Muted, null, "Run `node src/cli.js migrate-policy --write` in the router folder to turn policy.json into a models table. It checks that every agent's fallback chain stays the same."),
+    );
+  }
+
+  const s = catalog.settings;
+  const pending = catalog.suggestions.filter((x) => x.status === "pending");
+  const decided = catalog.suggestions.filter((x) => x.status !== "pending").slice(0, 3);
+  const providers = ["claude", "codex", "gemini"];
+  const ranks = [...new Set(catalog.models.map((m) => Number(m.rank)))].sort((a, b) => a - b);
+  const hoursValue = hours ?? String(s.everyHours ?? 24);
+
+  const smokeBadge = (m) => {
+    const r = catalog.smoke?.[`${m.provider}:${m.id}`];
+    if (!r) return null;
+    return h(Badge, { tone: r.ok ? "ok" : "error", title: `${r.detail ?? ""} · ${formatLocal(r.at)}` }, r.ok ? "tested" : "test failed");
+  };
+
+  return h(
+    "div",
+    { style: { display: "grid", gap: "10px", minWidth: 0 } },
+
+    // Settings
+    h(
+      Panel,
+      null,
+      h(SectionTitle, null, "Automation"),
+      h(
+        "div",
+        { style: { display: "flex", flexWrap: "wrap", alignItems: "center", gap: "8px", fontSize: "12px" } },
+        h("span", { style: { color: MUTED } }, "Table changes:"),
+        h(Button, { variant: s.mode === "manual" ? "primary" : "default", disabled: busy, onClick: () => act("settings", { mode: "manual" }) }, "Manual approval"),
+        h(Button, { variant: s.mode === "auto" ? "primary" : "default", disabled: busy, onClick: () => act("settings", { mode: "auto" }) }, "Auto"),
+        h(Button, { disabled: busy, onClick: () => act("settings", { enabled: !s.enabled }) }, s.enabled ? "Turn off" : "Turn on"),
+      ),
+      h(
+        Muted,
+        null,
+        s.enabled
+          ? s.mode === "auto"
+            ? "Auto: tested model-table changes roll out by themselves (canary first). Fallback-strategy changes still wait for you."
+            : "Manual: every suggestion waits here for your approval."
+          : "Off: no scans, no AI analysis, no rollout progress.",
+      ),
+      h(
+        "div",
+        { style: { display: "flex", flexWrap: "wrap", alignItems: "center", gap: "8px", fontSize: "12px" } },
+        h("span", { style: { color: MUTED } }, "AI analysis runs:"),
+        h(Select, {
+          value: s.trigger,
+          disabled: busy,
+          onChange: (v) => act("settings", { trigger: v }),
+          options: [
+            ["manual", "Only when I press the button"],
+            ["new_models", "When a new model appears"],
+            ["schedule", "On a schedule"],
+          ],
+        }),
+        s.trigger === "schedule" &&
+          h(
+            "span",
+            { style: { display: "inline-flex", alignItems: "center", gap: "4px" } },
+            "every",
+            h("input", {
+              type: "number",
+              min: 1,
+              max: 720,
+              value: hoursValue,
+              onChange: (e) => setHours(e.target.value),
+              onBlur: () => hours !== null && act("settings", { everyHours: Number(hours) }),
+              style: { width: "56px", fontSize: "12px", padding: "2px 4px", borderRadius: "6px", border: `1px solid ${BORDER}`, background: "transparent", color: "inherit" },
+            }),
+            "hours",
+          ),
+      ),
+      h(
+        "div",
+        { style: { display: "flex", flexWrap: "wrap", alignItems: "center", gap: "8px" } },
+        h(
+          Button,
+          {
+            variant: "primary",
+            disabled: busy || !s.enabled || Boolean(catalog.rollout),
+            title: catalog.rollout ? "Wait for the current rollout to finish" : undefined,
+            onClick: () => act("analyze", {}),
+          },
+          busy === "analyze" ? "Analyzing…" : "Run AI analysis now",
+        ),
+        h(Button, { disabled: busy, onClick: async () => setEstimate(await act("estimate", {}, { quiet: true })) }, "Estimate tokens"),
+        h(Button, { disabled: busy || !s.enabled, onClick: () => act("scan", {}) }, busy === "scan" ? "Scanning…" : "Scan models now"),
+      ),
+      h(
+        Muted,
+        null,
+        [
+          estimate?.estimatedTokens ? `Next run ≈ ${estimate.estimatedTokens.toLocaleString()} tokens on ${estimate.model}` : null,
+          catalog.advisor.lastRunAt ? `Last run ${formatAgo(catalog.advisor.lastRunAt, now)}${catalog.advisor.runs[0]?.tokens ? ` · ${catalog.advisor.runs[0].tokens.toLocaleString()} tokens` : ""}` : "No AI runs yet",
+          catalog.advisor.runCount ? `${catalog.advisor.totalTokens.toLocaleString()} tokens over ${catalog.advisor.runCount} runs` : null,
+          `uses ${s.advisorModel}`,
+        ]
+          .filter(Boolean)
+          .join(" · "),
+      ),
+      catalog.lastError && h(Muted, { style: { color: TONES.warn.fg } }, catalog.lastError),
+    ),
+
+    // Rollout
+    catalog.rollout &&
+      h(
+        Panel,
+        { style: { borderColor: TONES.info.border, backgroundColor: TONES.info.bg } },
+        h(SectionTitle, { right: `${catalog.rollout.moved}/${catalog.rollout.total} moved` }, "Rolling out"),
+        h("div", { style: { fontSize: "12px", fontWeight: 600 } }, catalog.rollout.summary),
+        h(
+          Muted,
+          null,
+          catalog.rollout.phase === "canary"
+            ? `Canary: ${catalog.rollout.canaries.join(", ") || "waiting for an idle agent"}. The rest follow after clean runs.`
+            : `Rolling out a few idle agents per check. Waiting: ${catalog.rollout.waiting.join(", ") || "none"}`,
+        ),
+        h(
+          "div",
+          { style: { display: "flex", gap: "6px", flexWrap: "wrap" } },
+          catalog.rollout.phase === "canary" && h(Button, { disabled: busy, onClick: () => act("promote", {}) }, "Skip canary"),
+          h(Button, { disabled: busy, onClick: () => act("rollback", {}) }, "Roll back"),
+        ),
+      ),
+
+    // Suggestions
+    h(
+      "div",
+      { style: { display: "grid", gap: "6px" } },
+      h(SectionTitle, null, `Suggestions waiting (${pending.length})`),
+      pending.length === 0 && h(Muted, null, "Nothing waiting for approval."),
+      pending.map((sug) =>
+        h(
+          Panel,
+          { key: sug.id, style: { borderColor: sug.valid ? TONES.warn.border : TONES.error.border } },
+          h(
+            "div",
+            { style: { display: "flex", justifyContent: "space-between", gap: "8px", alignItems: "flex-start", flexWrap: "wrap" } },
+            h("div", { style: { fontSize: "12px", fontWeight: 600, minWidth: 0, overflowWrap: "anywhere" } }, sug.summary || "Suggested change"),
+            h(Muted, null, `${sug.source.replace("ai:", "AI, ")} · ${formatAgo(sug.createdAt, now)}`),
+          ),
+          h(
+            "div",
+            { style: { display: "grid", gap: "2px" } },
+            sug.changes.map((c, i) =>
+              h(
+                "div",
+                { key: i, style: { fontSize: "12px" } },
+                `• ${describeChange(c)}`,
+                c.reason ? h(Muted, null, c.reason) : null,
+              ),
+            ),
+          ),
+          sug.needsApproval && h(Muted, { style: { color: TONES.info.fg } }, "Changes the fallback strategy, so it always needs your approval."),
+          sug.errors.length > 0 && h(Muted, { style: { color: TONES.error.fg } }, `Blocked: ${sug.errors.join("; ")}`),
+          sug.affected.length > 0 &&
+            h(
+              "div",
+              { style: { display: "grid", gap: "2px" } },
+              h(Muted, null, `Would change ${sug.affected.length} agent(s):`),
+              sug.affected.slice(0, 8).map((a) =>
+                h(
+                  "div",
+                  { key: a.id, style: { color: MUTED } },
+                  h("span", { style: { fontSize: "11px" } }, `${a.name}: `),
+                  h(Mono, null, a.peakChanged ? `${a.before[0]} → ${a.after[0]}` : "fallback order only"),
+                ),
+              ),
+              sug.affected.length > 8 && h(Muted, null, `+${sug.affected.length - 8} more`),
+            ),
+          h(
+            "div",
+            { style: { display: "flex", gap: "6px" } },
+            h(
+              Button,
+              {
+                variant: "primary",
+                disabled: busy || !sug.valid || Boolean(catalog.rollout),
+                title: catalog.rollout ? "Another change is still rolling out" : undefined,
+                onClick: () => act("approve", { id: sug.id }),
+              },
+              "Approve",
+            ),
+            h(Button, { disabled: busy, onClick: () => act("reject", { id: sug.id }) }, "Reject"),
+          ),
+        ),
+      ),
+      decided.length > 0 && h(Muted, null, `Recent: ${decided.map((d) => `${d.summary || "change"} (${d.status})`).join(" · ")}`),
+    ),
+
+    // Table
+    h(
+      Panel,
+      null,
+      h(SectionTitle, { right: s.protectedModels.length ? `protected: ${s.protectedModels.join(", ")}` : null }, "Model ranking"),
+      ranks.map((rank) =>
+        h(
+          "div",
+          { key: rank, style: { display: "grid", gap: "3px", paddingBottom: "4px", borderBottom: `1px solid ${BORDER}` } },
+          h("span", { style: { fontSize: "11px", fontWeight: 600, color: MUTED } }, `Rank ${rank}${rank === 1 ? " (best)" : ""}`),
+          providers.map((p) => {
+            const rows = catalog.models.filter((m) => Number(m.rank) === rank && m.provider === p);
+            if (rows.length === 0) return null;
+            return h(
+              "div",
+              { key: p, style: { display: "flex", flexWrap: "wrap", alignItems: "center", gap: "6px", fontSize: "12px" } },
+              h("span", { style: { width: "52px", color: MUTED, flex: "none" } }, PROVIDER_LABELS[p]),
+              rows.map((m) =>
+                h(
+                  "span",
+                  { key: m.id, style: { display: "inline-flex", alignItems: "center", gap: "4px", opacity: m.status === "active" ? 1 : 0.6 } },
+                  h(Mono, null, m.id),
+                  m.groups && h(Badge, { tone: "muted", title: "Only used by these role groups" }, m.groups.join(", ")),
+                  m.status !== "active" && h(Badge, { tone: m.status === "on_hold" ? "warn" : "muted" }, m.status.replace("_", " ")),
+                  smokeBadge(m),
+                ),
+              ),
+            );
+          }),
+        ),
+      ),
+      h(SectionTitle, null, "Fallback strategy by role group"),
+      Object.entries(catalog.roleGroups).map(([g, def]) =>
+        h(
+          "div",
+          { key: g, style: { fontSize: "12px", display: "grid", gap: "1px" } },
+          h("span", { style: { fontWeight: 600 } }, `${g} `, h("span", { style: { color: MUTED, fontWeight: 400, fontSize: "11px" } }, `${def.agents} agents`)),
+          h(
+            Muted,
+            null,
+            Object.entries(def.ranks)
+              .sort(([a], [b]) => Number(a) - Number(b))
+              .map(([r, ps]) => `rank ${r}: ${ps.map((p) => PROVIDER_LABELS[p] ?? p).join(" → ")}`)
+              .join(" · "),
+          ),
+        ),
+      ),
+      h(
+        Muted,
+        null,
+        [
+          catalog.discovery.scannedAt ? `Models scanned ${formatAgo(catalog.discovery.scannedAt, now)}` : "Not scanned yet",
+          catalog.discovery.newModels.length ? `new: ${catalog.discovery.newModels.map((m) => m.id).join(", ")}` : null,
+          catalog.discovery.notListed.length ? `in the table but not in Paperclip's list: ${catalog.discovery.notListed.map((m) => m.id).join(", ")}` : null,
+        ]
+          .filter(Boolean)
+          .join(" · "),
+      ),
+    ),
+
+    // Auto-added agents
+    catalog.autoAdded.length > 0 &&
+      h(
+        Panel,
+        { style: { borderColor: TONES.warn.border } },
+        h(SectionTitle, null, `Auto-added agents to review (${catalog.autoAdded.length})`),
+        catalog.autoAdded.map((a) =>
+          h(
+            "div",
+            { key: a.id, style: { display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: "6px", fontSize: "12px" } },
+            h("span", null, h("strong", null, a.name), h("span", { style: { color: MUTED } }, ` · ${a.roleGroup}${a.pin ? ` · pinned to ${a.pin}` : ""}`)),
+            h(
+              "span",
+              { style: { display: "inline-flex", gap: "6px", alignItems: "center" } },
+              h(Select, {
+                value: a.roleGroup,
+                disabled: busy,
+                onChange: (v) => act("accept-agent", { agentId: a.id, roleGroup: v }),
+                options: Object.keys(catalog.roleGroups).map((g) => [g, g]),
+              }),
+              h(Button, { disabled: busy, onClick: () => act("accept-agent", { agentId: a.id }) }, "Accept"),
+            ),
+          ),
+        ),
+      ),
+    catalog.unenrolled.length > 0 &&
+      h(Muted, { style: { color: TONES.warn.fg } }, `Could not auto-add: ${catalog.unenrolled.map((u) => `${u.name} (${u.reason})`).join("; ")}`),
+
+    // History
+    h(
+      "div",
+      { style: { display: "grid", gap: "4px" } },
+      h(
+        SectionTitle,
+        { right: catalog.canUndo ? h(Button, { disabled: busy, onClick: () => act("undo", {}) }, "Undo last change") : null },
+        "Change history",
+      ),
+      catalog.audit.length === 0
+        ? h(Muted, null, "No table changes yet.")
+        : catalog.audit.map((e) =>
+            h(
+              "div",
+              { key: e.id, style: { display: "flex", justifyContent: "space-between", gap: "8px", fontSize: "12px" } },
+              h("span", { style: { minWidth: 0, overflowWrap: "anywhere", textDecoration: e.undoneAt ? "line-through" : "none" } }, `${e.summary}`),
+              h("span", { title: formatLocal(e.at), style: { color: MUTED, fontSize: "11px", whiteSpace: "nowrap" } }, `${e.by} · ${formatAgo(e.at, now)}`),
+            ),
+          ),
+    ),
+  );
+}
+
+// ---------------------------------------------------------------------------
 // Widget
 // ---------------------------------------------------------------------------
 
@@ -431,6 +780,7 @@ export function QuotaRouterDashboardWidget({ context }) {
   const runRefreshAction = usePluginAction("refresh");
   const runDryRunAction = usePluginAction("dry-run");
   const runReconcileAction = usePluginAction("reconcile");
+  const runCatalogAction = usePluginAction("catalog");
   const pushToast = usePluginToast();
 
   const [actionSnapshot, setActionSnapshot] = useState(null);
@@ -519,6 +869,41 @@ export function QuotaRouterDashboardWidget({ context }) {
     [notify, runAction, runReconcileAction],
   );
 
+  const actCatalog = useCallback(
+    async (kind, params = {}, { quiet = false } = {}) => {
+      setBusyAction(kind);
+      setActionError(null);
+      try {
+        const res = await runCatalogAction({ companyId: context?.companyId, kind, ...params });
+        if (res?.snapshot) setActionSnapshot(res.snapshot);
+        setNow(Date.now());
+        if (!quiet) {
+          const r = res?.result;
+          const body =
+            kind === "analyze"
+              ? r?.error
+                ? r.error
+                : r?.suggestion
+                  ? `Suggestion ready${r.tokens ? ` (${r.tokens.toLocaleString()} tokens)` : ""}`
+                  : `No changes suggested${r?.tokens ? ` (${r.tokens.toLocaleString()} tokens)` : ""}`
+              : kind === "scan"
+                ? `${r?.newModels?.length ?? 0} new, ${r?.goneModels?.length ?? 0} gone`
+                : "Done";
+          notify(`Models: ${kind}`, body, r?.error ? "error" : "success");
+        }
+        return res?.result ?? null;
+      } catch (err) {
+        const msg = err?.message || String(err);
+        setActionError(msg);
+        notify(`Models: ${kind} failed`, msg, "error");
+        return null;
+      } finally {
+        setBusyAction(null);
+      }
+    },
+    [context?.companyId, notify, runCatalogAction],
+  );
+
   if (loading && !snapshot) {
     return h(Muted, { style: { fontSize: "13px", padding: "8px 0" } }, "Loading Quota Router…");
   }
@@ -594,6 +979,11 @@ export function QuotaRouterDashboardWidget({ context }) {
           h("span", { style: { fontSize: "14px", fontWeight: 600 } }, "Quota Router"),
           h(Badge, { tone: overallTone }, overallLabel),
           snapshot?.reconciling && h(Badge, { tone: "info" }, "reconciling…"),
+          (() => {
+            const waiting = snapshot?.catalog?.suggestions?.filter((x) => x.status === "pending").length ?? 0;
+            return waiting > 0 ? h(Badge, { tone: "warn", title: "Open the Models tab to review" }, `${waiting} model suggestion${waiting === 1 ? "" : "s"}`) : null;
+          })(),
+          snapshot?.catalog?.rollout && h(Badge, { tone: "info" }, "rolling out a model change"),
         ),
         h(
           Muted,
@@ -734,6 +1124,11 @@ export function QuotaRouterDashboardWidget({ context }) {
         { variant: activeTab === "history" ? "primary" : "default", onClick: () => setActiveTab((p) => (p === "history" ? null : "history")) },
         `Recent switches (${history.length})`,
       ),
+      h(
+        Button,
+        { variant: activeTab === "models" ? "primary" : "default", onClick: () => setActiveTab((p) => (p === "models" ? null : "models")) },
+        `Models${snapshot?.catalog ? ` (${snapshot.catalog.suggestions.filter((x) => x.status === "pending").length} waiting)` : ""}`,
+      ),
     ),
 
     activeTab === "agents" &&
@@ -742,6 +1137,8 @@ export function QuotaRouterDashboardWidget({ context }) {
         { style: { maxHeight: "360px", overflowY: "auto", paddingRight: "4px" } },
         agents.map((a) => h(AgentRow, { key: a.id, a })),
       ),
+
+    activeTab === "models" && h(ModelsPanel, { catalog: snapshot?.catalog ?? null, now, busy: busyAction, act: actCatalog }),
 
     activeTab === "history" &&
       h(

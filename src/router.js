@@ -6,6 +6,47 @@ import { fetchAgents, fetchRecentRuns, patchAgent, resetAgentSession } from "./p
 import { buildCleanAdapterConfig, profileMatchesAgent, selectProfileForAgent } from "./planner.js";
 import { signInExpiryWarning } from "./claude-gate.js";
 import { collectQuotaSnapshotWithState } from "./probes.js";
+import { catalogSettings, expandPolicy, isCatalogPolicy } from "./catalog.js";
+import {
+  acceptEnrolled,
+  analyzeOnce,
+  approveSuggestion,
+  buildAdvisorPrompt,
+  discoverModels,
+  estimateAdvisorTokens,
+  modelRunStats,
+  normalizeCatalogState,
+  rejectSuggestion,
+  rollbackNow,
+  runAdvisor,
+  runCatalogCycle,
+  savePolicy,
+  smokeTestModel,
+  undoLastChange,
+  updateSettings,
+  advanceRollout,
+  diffDiscovery,
+} from "./catalog-cycle.js";
+
+// One router operation at a time in this process (reconcile and dashboard actions
+// both read-modify-write the policy and state files).
+let routerLock = Promise.resolve();
+export function withRouterLock(fn) {
+  const run = routerLock.then(fn, fn);
+  routerLock = run.catch(() => {});
+  return run;
+}
+
+function catalogDeps(logPath, overrides = {}) {
+  return {
+    discover: discoverModels,
+    smoke: smokeTestModel,
+    advisor: runAdvisor,
+    save: savePolicy,
+    log: (line) => appendLog(line, logPath),
+    ...overrides,
+  };
+}
 
 export const DEFAULT_POLICY_PATH = path.resolve(import.meta.dirname, "..", "config", "policy.json");
 export const DEFAULT_STATE_PATH = path.join(os.homedir(), ".paperclip", "quota-router-state.json");
@@ -57,20 +98,41 @@ function redactQuotaError(q) {
   return { ...q };
 }
 
-export async function runReconcileOnce({
+export function runReconcileOnce(opts = {}) {
+  return withRouterLock(() => reconcileUnlocked(opts));
+}
+
+async function reconcileUnlocked({
   policyPath = DEFAULT_POLICY_PATH,
   statePath = DEFAULT_STATE_PATH,
   logPath = DEFAULT_LOG_PATH,
   dryRun = false,
+  catalogOverrides = {},
 } = {}) {
-  const policy = await loadPolicy(policyPath);
+  let rawPolicy = await loadPolicy(policyPath);
   const prevState = await loadState(statePath);
 
   const [agents, runs] = await Promise.all([
-    fetchAgents(policy.paperclipBaseUrl, policy.companyId),
-    fetchRecentRuns(policy.paperclipBaseUrl, policy.companyId, 60),
+    fetchAgents(rawPolicy.paperclipBaseUrl, rawPolicy.companyId),
+    fetchRecentRuns(rawPolicy.paperclipBaseUrl, rawPolicy.companyId, 100),
   ]);
   const agentsById = new Map(agents.map((a) => [a.id, a]));
+
+  // Models table: auto-enrol, rollout progress, discovery, AI analysis.
+  const cycle = await runCatalogCycle({
+    policy: rawPolicy,
+    policyPath,
+    catalog: prevState.catalog,
+    agents,
+    agentsById,
+    runs,
+    quotas: prevState.quotas,
+    deps: catalogDeps(logPath, catalogOverrides),
+    dryRun,
+  });
+  rawPolicy = cycle.policy;
+  const catalog = cycle.catalog;
+  const policy = expandPolicy(rawPolicy, { rollout: catalog.rollout });
 
   const snapshot = await collectQuotaSnapshotWithState({
     commands: policy.commands,
@@ -211,6 +273,7 @@ export async function runReconcileOnce({
         thresholds: policy.thresholds,
         quotas: cleanQuotas,
         claudeProbe,
+        catalog,
         agentProfiles: nextAgentProfiles,
         history: nextHistory.slice(-50),
       },
@@ -218,14 +281,15 @@ export async function runReconcileOnce({
     );
   }
 
-  return { policy, quotas, decisions, dryRun };
+  return { policy, quotas, decisions, dryRun, catalog };
 }
 
 export async function inspectStatus({
   policyPath = DEFAULT_POLICY_PATH,
   statePath = DEFAULT_STATE_PATH,
 } = {}) {
-  const [policy, savedState] = await Promise.all([loadPolicy(policyPath), loadState(statePath)]);
+  const [rawPolicy, savedState] = await Promise.all([loadPolicy(policyPath), loadState(statePath)]);
+  const policy = expandPolicy(rawPolicy, { rollout: savedState?.catalog?.rollout ?? null });
   const [agents, runs] = await Promise.all([
     fetchAgents(policy.paperclipBaseUrl, policy.companyId),
     fetchRecentRuns(policy.paperclipBaseUrl, policy.companyId, 60),
@@ -291,13 +355,16 @@ function claudeProbeStatus(probe, nowMs = Date.now()) {
  * Build a JSON-serializable snapshot for the Paperclip Dashboard Widget and plugin health view.
  */
 export function buildDashboardSnapshot({
-  policy,
+  policy: inputPolicy,
   quotas = {},
   agentsById = new Map(),
   savedState = null,
   policyPath = DEFAULT_POLICY_PATH,
   meta = {},
 }) {
+  // Catalog policies are expanded into per-agent chains here too (callers may pass the raw file).
+  const needsExpand = isCatalogPolicy(inputPolicy) && (inputPolicy.agents ?? []).some((a) => !Array.isArray(a.profiles));
+  const policy = needsExpand ? expandPolicy(inputPolicy, { rollout: savedState?.catalog?.rollout ?? null }) : inputPolicy;
   const quotaRows = QUOTA_BUCKET_LABELS.map(([key, label, sublabel]) => {
     const q = quotas?.[key] ?? null;
     return {
@@ -416,6 +483,8 @@ export function buildDashboardSnapshot({
       deferred: isDeferred,
       reason,
       missing: false,
+      autoAdded: agentPolicy.autoAdded ?? null,
+      pinned: agentPolicy.pin ?? null,
     };
   });
 
@@ -454,6 +523,7 @@ export function buildDashboardSnapshot({
     lastRunSummary: meta?.lastRunSummary ?? null,
     quotas: quotaRows,
     claudeProbe: claudeProbeStatus(savedState?.claudeProbe),
+    catalog: buildCatalogView(policy, savedState?.catalog),
     unmanaged,
     agents: agentRows,
     summary: {
@@ -468,5 +538,197 @@ export function buildDashboardSnapshot({
       byAdapter,
     },
     history,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Models table: dashboard actions
+// ---------------------------------------------------------------------------
+
+/**
+ * Run one dashboard action against the models table under the router lock.
+ * kind: approve | reject | undo | rollback | promote | settings | accept-agent | analyze | scan | estimate
+ */
+export function runCatalogAction(kind, params = {}, {
+  policyPath = DEFAULT_POLICY_PATH,
+  statePath = DEFAULT_STATE_PATH,
+  logPath = DEFAULT_LOG_PATH,
+  catalogOverrides = {},
+} = {}) {
+  return withRouterLock(async () => {
+    const policy = await loadPolicy(policyPath);
+    if (!isCatalogPolicy(policy)) {
+      throw new Error("policy.json has no models table yet; run `node src/cli.js migrate-policy --write` first");
+    }
+    const state = await loadState(statePath);
+    let catalog = normalizeCatalogState(state.catalog);
+    const deps = catalogDeps(logPath, catalogOverrides);
+    let result = null;
+    let nextPolicy = policy;
+
+    const liveContext = async () => {
+      const [agents, runs] = await Promise.all([
+        fetchAgents(policy.paperclipBaseUrl, policy.companyId),
+        fetchRecentRuns(policy.paperclipBaseUrl, policy.companyId, 100),
+      ]);
+      return { agents, runs, agentsById: new Map(agents.map((a) => [a.id, a])) };
+    };
+
+    switch (kind) {
+      case "approve": {
+        const res = await approveSuggestion({ policy, policyPath, catalog, id: params.id, save: deps.save });
+        nextPolicy = res.policy;
+        catalog = res.catalog;
+        await deps.log(`CATALOG approved: ${catalog.audit.at(-1)?.summary ?? params.id}`);
+        break;
+      }
+      case "reject":
+        catalog = rejectSuggestion({ catalog, id: params.id });
+        break;
+      case "undo": {
+        const res = await undoLastChange({ policy, policyPath, catalog, save: deps.save });
+        nextPolicy = res.policy;
+        catalog = res.catalog;
+        await deps.log(`CATALOG ${catalog.audit.at(-1)?.summary}`);
+        break;
+      }
+      case "rollback": {
+        const res = await rollbackNow({ policy, policyPath, catalog, save: deps.save });
+        nextPolicy = res.policy;
+        catalog = res.catalog;
+        await deps.log(`CATALOG ${catalog.audit.at(-1)?.summary}`);
+        break;
+      }
+      case "promote": {
+        if (!catalog.rollout) throw new Error("No rollout in progress");
+        const { agentsById, runs } = await liveContext();
+        const step = advanceRollout({ rollout: catalog.rollout, agentsById, runs, settings: catalogSettings(policy), promote: true });
+        catalog = { ...catalog, rollout: step.outcome === "complete" ? null : step.rollout };
+        break;
+      }
+      case "settings":
+        nextPolicy = await updateSettings({ policy, policyPath, patch: params, save: deps.save });
+        await deps.log(`CATALOG settings changed: ${JSON.stringify(params)}`);
+        break;
+      case "accept-agent":
+        nextPolicy = await acceptEnrolled({ policy, policyPath, agentId: params.agentId, roleGroup: params.roleGroup ?? null, save: deps.save });
+        break;
+      case "scan": {
+        const found = await deps.discover({ baseUrl: policy.paperclipBaseUrl, companyId: policy.companyId });
+        const diff = diffDiscovery({ seen: catalog.seen, available: found.available, models: policy.models });
+        catalog = {
+          ...catalog,
+          seen: { ...(catalog.seen ?? {}), ...found.available },
+          available: found.available,
+          scannedAt: new Date().toISOString(),
+          newModels: [...(catalog.newModels ?? []), ...diff.newModels].filter(
+            (m, i, arr) => arr.findIndex((x) => x.provider === m.provider && x.id === m.id) === i,
+          ),
+          goneModels: diff.goneModels,
+          notListed: diff.notListed,
+          lastError: found.errors.length ? `discovery: ${found.errors.join("; ")}` : null,
+        };
+        result = { newModels: diff.newModels, goneModels: diff.goneModels };
+        break;
+      }
+      case "estimate": {
+        const { agentsById, runs } = await liveContext();
+        const prompt = buildAdvisorPrompt({
+          policy,
+          available: catalog.available,
+          newModels: catalog.newModels,
+          stats: modelRunStats(runs, agentsById),
+          quotas: state.quotas,
+        });
+        result = { estimatedTokens: estimateAdvisorTokens(prompt, catalog.advisorRuns), model: catalogSettings(policy).advisor.model };
+        break;
+      }
+      case "analyze": {
+        if (catalog.rollout) throw new Error("A change is still rolling out; wait for it to finish before a new analysis");
+        const { agentsById, runs } = await liveContext();
+        const res = await analyzeOnce({ policy, catalog, agentsById, runs, quotas: state.quotas, trigger: "manual", deps });
+        catalog = res.catalog;
+        if (res.error) await deps.log(`CATALOG AI analysis failed: ${res.error}`);
+        else await deps.log(`CATALOG AI analysis (manual): ${res.suggestion ? res.suggestion.summary : "no changes suggested"}`);
+        result = { suggestion: res.suggestion, error: res.error, tokens: catalog.advisorRuns.at(-1)?.tokens ?? null };
+        break;
+      }
+      default:
+        throw new Error(`Unknown catalog action "${kind}"`);
+    }
+
+    await saveState({ ...state, catalog }, statePath);
+    return { result, policy: nextPolicy, catalog };
+  });
+}
+
+/** Dashboard view of the models table, suggestions, rollout and history. */
+export function buildCatalogView(policy, catalogState, agentsById = new Map()) {
+  if (!isCatalogPolicy(policy)) return null;
+  const settings = catalogSettings(policy);
+  const catalog = normalizeCatalogState(catalogState);
+  const runsTotal = catalog.advisorRuns.reduce((sum, r) => sum + (r.tokens ?? 0), 0);
+  return {
+    settings: {
+      enabled: settings.enabled,
+      mode: settings.mode,
+      autoEnroll: settings.autoEnroll,
+      trigger: settings.advisor.trigger,
+      everyHours: settings.advisor.everyHours,
+      advisorModel: settings.advisor.model,
+      protectedModels: settings.protectedModels,
+    },
+    models: policy.models,
+    roleGroups: Object.fromEntries(
+      Object.entries(policy.roleGroups).map(([g, def]) => [
+        g,
+        { ranks: def.ranks, agents: (policy.agents ?? []).filter((a) => a.roleGroup === g).length },
+      ]),
+    ),
+    smoke: catalog.smoke,
+    discovery: {
+      scannedAt: catalog.scannedAt,
+      newModels: catalog.newModels,
+      goneModels: catalog.goneModels,
+      notListed: catalog.notListed,
+    },
+    suggestions: [...catalog.suggestions].reverse().slice(0, 10).map((s) => ({
+      id: s.id,
+      createdAt: s.createdAt,
+      source: s.source,
+      summary: s.summary,
+      changes: s.changes,
+      valid: s.valid,
+      errors: s.errors,
+      needsApproval: s.needsApproval,
+      affected: s.affected,
+      status: s.status,
+    })),
+    rollout: catalog.rollout
+      ? {
+          summary: catalog.rollout.summary,
+          startedAt: catalog.rollout.startedAt,
+          phase: catalog.rollout.phase,
+          total: catalog.rollout.affected.length,
+          moved: Object.keys(catalog.rollout.allowed).length,
+          canaries: catalog.rollout.canaries.map((id) => catalog.rollout.affected.find((a) => a.id === id)?.name ?? id),
+          waiting: catalog.rollout.affected
+            .filter((a) => !Object.hasOwn(catalog.rollout.allowed, a.id))
+            .map((a) => a.name),
+        }
+      : null,
+    audit: [...catalog.audit].reverse().slice(0, 15).map(({ before, after, ...rest }) => rest),
+    canUndo: catalog.audit.some((e) => e.kind === "apply" && !e.undoneAt),
+    advisor: {
+      lastRunAt: catalog.lastAdvisorAt,
+      runs: [...catalog.advisorRuns].reverse().slice(0, 5),
+      totalTokens: runsTotal,
+      runCount: catalog.advisorRuns.length,
+    },
+    autoAdded: (policy.agents ?? [])
+      .filter((a) => a.autoAdded)
+      .map((a) => ({ id: a.id, name: a.name, roleGroup: a.roleGroup, pin: a.pin ?? null, addedAt: a.autoAdded })),
+    unenrolled: catalog.unenrolled ?? [],
+    lastError: catalog.lastError,
   };
 }
