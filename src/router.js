@@ -4,7 +4,7 @@ import path from "node:path";
 
 import { fetchAgents, fetchRecentRuns, patchAgent, resetAgentSession } from "./paperclip.js";
 import { buildCleanAdapterConfig, profileMatchesAgent, selectProfileForAgent } from "./planner.js";
-import { collectQuotaSnapshot } from "./probes.js";
+import { collectQuotaSnapshotWithState } from "./probes.js";
 
 export const DEFAULT_POLICY_PATH = path.resolve(import.meta.dirname, "..", "config", "policy.json");
 export const DEFAULT_STATE_PATH = path.join(os.homedir(), ".paperclip", "quota-router-state.json");
@@ -71,12 +71,21 @@ export async function runReconcileOnce({
   ]);
   const agentsById = new Map(agents.map((a) => [a.id, a]));
 
-  const quotas = await collectQuotaSnapshot({
+  const snapshot = await collectQuotaSnapshotWithState({
     commands: policy.commands,
     runs,
     agentsById,
     reactiveCooldownMin: policy.thresholds.reactiveCooldownMin ?? 20,
+    claudeProbeState: prevState.claudeProbe ?? null,
+    // Dry runs preview with the saved Claude reading so they never spend a probe.
+    allowClaudeProbe: !dryRun,
   });
+  const quotas = snapshot.quotas;
+  const claudeProbe = snapshot.claudeProbe;
+  if (!dryRun && snapshot.claudeProbed && claudeProbe?.lastError) {
+    const backoff = claudeProbe.backoffUntil ? `; backing off until ${claudeProbe.backoffUntil}` : "";
+    await appendLog(`CLAUDE PROBE ${claudeProbe.lastError}${backoff}`, logPath);
+  }
 
   const decisions = [];
   const nextAgentProfiles = { ...(prevState.agentProfiles || {}) };
@@ -187,6 +196,7 @@ export async function runReconcileOnce({
         lastCheckedAt: new Date().toISOString(),
         thresholds: policy.thresholds,
         quotas: cleanQuotas,
+        claudeProbe,
         agentProfiles: nextAgentProfiles,
         history: nextHistory.slice(-50),
       },
@@ -207,11 +217,15 @@ export async function inspectStatus({
     fetchRecentRuns(policy.paperclipBaseUrl, policy.companyId, 60),
   ]);
   const agentsById = new Map(agents.map((a) => [a.id, a]));
-  const quotas = await collectQuotaSnapshot({
+  // Status/dashboard refreshes never probe Claude: they reuse the saved reading,
+  // so only the scheduled reconcile spends calls on the rate-limited endpoint.
+  const { quotas } = await collectQuotaSnapshotWithState({
     commands: policy.commands,
     runs,
     agentsById,
     reactiveCooldownMin: policy.thresholds.reactiveCooldownMin ?? 20,
+    claudeProbeState: savedState?.claudeProbe ?? null,
+    allowClaudeProbe: false,
   });
 
   return { policy, quotas, agentsById, savedState };

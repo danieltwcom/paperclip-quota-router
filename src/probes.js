@@ -4,6 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 
+import { resolveClaudeQuotas } from "./claude-gate.js";
+
 const execFileAsync = promisify(execFile);
 
 const QUOTA_ERROR_RE =
@@ -335,6 +337,17 @@ export function parseClaudeUsageResponse(body) {
   return { claude_all: claudeAll, claude_fable: claudeFable };
 }
 
+/** Parse a Retry-After header (seconds or HTTP date) into whole seconds, or null. */
+export function parseRetryAfterSec(value, nowMs = Date.now()) {
+  if (value === null || value === undefined) return null;
+  const text = String(value).trim();
+  if (!text) return null;
+  if (/^\d+$/.test(text)) return Number(text);
+  const at = Date.parse(text);
+  if (!Number.isFinite(at)) return null;
+  return Math.max(0, Math.ceil((at - nowMs) / 1000));
+}
+
 export async function probeClaudeQuota(
   credPath = path.join(os.homedir(), ".claude", ".credentials.json"),
   fetchImpl = fetch,
@@ -357,13 +370,18 @@ export async function probeClaudeQuota(
     });
     if (!res.ok) {
       await res.body?.cancel?.();
-      throw new Error(`Claude usage HTTP ${res.status}`);
+      const err = new Error(`Claude usage HTTP ${res.status}`);
+      err.httpStatus = res.status;
+      err.retryAfterSec = parseRetryAfterSec(res.headers?.get?.("retry-after"));
+      throw err;
     }
     const body = await res.json();
     return parseClaudeUsageResponse(body);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     return {
+      httpStatus: typeof err?.httpStatus === "number" ? err.httpStatus : null,
+      retryAfterSec: typeof err?.retryAfterSec === "number" ? err.retryAfterSec : null,
       claude_all: {
         ok: false,
         bucket: "claude_all",
@@ -431,12 +449,38 @@ export function detectReactiveQuotaFailures(runs, agentsById, nowMs = Date.now()
 /**
  * Probe all three subscriptions concurrently and merge reactive run failure flags.
  */
-export async function collectQuotaSnapshot({ commands, runs, agentsById, reactiveCooldownMin = 20 }) {
-  const [gemini, codex, claude] = await Promise.all([
-    probeGeminiQuota(commands.agy),
-    probeCodexQuota(),
-    probeClaudeQuota(),
+export async function collectQuotaSnapshot(args) {
+  return (await collectQuotaSnapshotWithState(args)).quotas;
+}
+
+/**
+ * Same as collectQuotaSnapshot, but Claude is gated (interval, 429 backoff,
+ * last-good reuse) and the next `claudeProbe` state is returned for saving.
+ */
+export async function collectQuotaSnapshotWithState({
+  commands,
+  runs,
+  agentsById,
+  reactiveCooldownMin = 20,
+  claudeProbeState = null,
+  allowClaudeProbe = true,
+  probes = {},
+  nowMs = Date.now(),
+}) {
+  const probeGemini = probes.gemini ?? probeGeminiQuota;
+  const probeCodex = probes.codex ?? probeCodexQuota;
+  const probeClaude = probes.claude ?? probeClaudeQuota;
+  const [gemini, codex, claudeResolved] = await Promise.all([
+    probeGemini(commands.agy),
+    probeCodex(),
+    resolveClaudeQuotas({
+      state: claudeProbeState,
+      probe: () => probeClaude(),
+      nowMs,
+      allowProbe: allowClaudeProbe,
+    }),
   ]);
+  const claude = claudeResolved.quotas;
 
   const quotas = {
     gemini,
@@ -448,7 +492,7 @@ export async function collectQuotaSnapshot({ commands, runs, agentsById, reactiv
   const reactive = detectReactiveQuotaFailures(
     runs,
     agentsById,
-    Date.now(),
+    nowMs,
     reactiveCooldownMin * 60_000,
   );
   for (const [bucket, info] of reactive.entries()) {
@@ -460,5 +504,5 @@ export async function collectQuotaSnapshot({ commands, runs, agentsById, reactiv
     q.ok = true;
   }
 
-  return quotas;
+  return { quotas, claudeProbe: claudeResolved.state, claudeProbed: claudeResolved.probed };
 }
