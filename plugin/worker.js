@@ -1,6 +1,10 @@
 import { definePlugin, runWorker } from "@paperclipai/plugin-sdk";
 
+import fs from "node:fs";
+import path from "node:path";
+
 import { fetchAgents } from "../src/paperclip.js";
+import { acquireRouterLock, describeHolder, releaseRouterLock } from "../src/instance-lock.js";
 import {
   DEFAULT_POLICY_PATH,
   appendLog,
@@ -13,6 +17,26 @@ import {
 } from "../src/router.js";
 
 const CACHE_TTL_MS = 60_000;
+const STARTUP_RETRY_DELAYS_MS = [2_000, 5_000, 15_000, 30_000, 60_000];
+const REPO_ROOT = path.resolve(import.meta.dirname, "..");
+const LOADED_AT_MS = Date.now();
+
+/** Code files the worker has loaded; if any changed on disk since start, a reload is needed. */
+export function codeChangedSince(loadedAtMs, root = REPO_ROOT) {
+  const files = [path.join(root, "plugin", "worker.js"), path.join(root, "plugin", "manifest.js")];
+  try {
+    for (const f of fs.readdirSync(path.join(root, "src"))) if (f.endsWith(".js")) files.push(path.join(root, "src", f));
+  } catch {
+    return false;
+  }
+  return files.some((f) => {
+    try {
+      return fs.statSync(f).mtimeMs > loadedAtMs + 1000;
+    } catch {
+      return false;
+    }
+  });
+}
 const SAVED_STATE_FRESH_MS = 180_000;
 
 function emptyErrorSnapshot(policyPath, errorMessage, meta = {}) {
@@ -53,6 +77,10 @@ export function createQuotaRouterPlugin(deps = {}) {
     runReconcileOnce: deps.runReconcileOnce ?? runReconcileOnce,
     runCatalogAction: deps.runCatalogAction ?? runCatalogAction,
     defaultPolicyPath: deps.defaultPolicyPath ?? DEFAULT_POLICY_PATH,
+    acquireLock: deps.acquireLock ?? ((opts) => acquireRouterLock(opts)),
+    releaseLock: deps.releaseLock ?? ((opts) => releaseRouterLock(opts)),
+    codeChanged: deps.codeChanged ?? (() => codeChangedSince(LOADED_AT_MS)),
+    startupDelays: deps.startupDelays ?? STARTUP_RETRY_DELAYS_MS,
   };
 
   let ctxRef = null;
@@ -91,6 +119,11 @@ export function createQuotaRouterPlugin(deps = {}) {
   }
 
   async function executeReconcile(trigger) {
+    // Only one router may change agents: refuse while the CLI daemon holds the lock.
+    const lock = await api.acquireLock({ kind: "plugin" });
+    if (!lock.ok) {
+      throw new Error(`${describeHolder(lock.holder)} is already routing agents; stop it so the plugin can take over`);
+    }
     const policyPath = resolvePolicyPath();
     const res = await api.runReconcileOnce({ policyPath, dryRun: false });
     const [agents, savedState] = await Promise.all([
@@ -288,6 +321,7 @@ export function createQuotaRouterPlugin(deps = {}) {
         policyPath,
         meta: {
           reconciling: Boolean(inFlightReconcile),
+          codeStale: api.codeChanged(),
           lastCheckedAt:
             savedState?.lastCheckedAt ??
             (cachedInspect ? new Date(cachedInspect.atMs).toISOString() : null),
@@ -416,11 +450,20 @@ export function createQuotaRouterPlugin(deps = {}) {
       });
       await api.appendLog("Quota router plugin worker started").catch(() => {});
 
-      startupTimer = setTimeout(() => {
-        startupTimer = null;
-        void runSerializedReconcile("startup").catch(() => {});
-      }, 2000);
-      startupTimer.unref?.();
+      // Paperclip may still be starting when the worker loads: retry with backoff.
+      const startupAttempt = (attempt) => {
+        startupTimer = setTimeout(async () => {
+          startupTimer = null;
+          if (shuttingDown) return;
+          try {
+            await runSerializedReconcile(attempt === 0 ? "startup" : `startup-retry-${attempt}`);
+          } catch {
+            if (attempt + 1 < api.startupDelays.length) startupAttempt(attempt + 1);
+          }
+        }, api.startupDelays[attempt]);
+        startupTimer.unref?.();
+      };
+      startupAttempt(0);
     },
 
     async onValidateConfig(config) {
@@ -467,6 +510,7 @@ export function createQuotaRouterPlugin(deps = {}) {
         clearTimeout(startupTimer);
         startupTimer = null;
       }
+      await api.releaseLock({}).catch(() => {});
       ctxRef?.logger.info("Quota router plugin worker stopped");
       await api.appendLog("Quota router plugin worker stopped").catch(() => {});
     },

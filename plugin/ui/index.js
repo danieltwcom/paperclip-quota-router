@@ -314,7 +314,13 @@ function quotaFooterLines(q, claudeProbe, now) {
     }
   }
   if (q.reactiveExhausted) {
-    lines.push({ tone: "error", text: `Run hit a quota limit (${q.reactiveAgent || "agent"}); cooling down` });
+    lines.push({
+      tone: "error",
+      text:
+        q.reactiveKind === "auth"
+          ? `Login failing (${q.reactiveCode || "auth error"}, ${q.reactiveAgent || "agent"}); agents moved off until it recovers. Sign in again if it persists.`
+          : `Run hit a quota limit (${q.reactiveAgent || "agent"}); cooling down`,
+    });
   }
   return lines;
 }
@@ -1002,6 +1008,27 @@ export function QuotaRouterDashboardWidget({ context }) {
         h(Button, { variant: "primary", disabled: isBusy, onClick: handleReconcile, title: "Apply routing now" }, busyAction === "reconcile" ? "Running…" : "Reconcile"),
       ),
     ),
+
+    // Reload-needed banner
+    snapshot?.codeStale &&
+      h(
+        "div",
+        {
+          style: {
+            fontSize: "12px",
+            color: TONES.warn.fg,
+            backgroundColor: TONES.warn.bg,
+            border: `1px solid ${TONES.warn.border}`,
+            borderRadius: "6px",
+            padding: "8px 10px",
+            display: "grid",
+            gap: "4px",
+          },
+        },
+        h("strong", null, "Router code was updated; the running copy is older."),
+        h("span", null, "Reload the plugin to use the new code: "),
+        h(Mono, null, "paperclipai plugin disable doubledlab.quota-router && paperclipai plugin enable doubledlab.quota-router"),
+      ),
 
     // Error banner
     (actionError || (snapshot && snapshot.ok === false && snapshot.error)) &&

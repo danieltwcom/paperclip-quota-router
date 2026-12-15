@@ -38,7 +38,21 @@ async function cmdStatus() {
 }
 
 async function cmdOnce(dryRun) {
-  const { quotas, decisions } = await runReconcileOnce({ dryRun });
+  const { acquireRouterLock, releaseRouterLock, describeHolder } = await import("./instance-lock.js");
+  if (!dryRun) {
+    const lock = await acquireRouterLock({ kind: "cli-once" });
+    if (!lock.ok) {
+      console.error(`Not running: ${describeHolder(lock.holder)} is already routing agents. Use --dry-run to preview.`);
+      process.exit(2);
+    }
+  }
+  let result;
+  try {
+    result = await runReconcileOnce({ dryRun });
+  } finally {
+    if (!dryRun) await releaseRouterLock();
+  }
+  const { quotas, decisions } = result;
   console.log(dryRun ? "=== DRY RUN QUOTAS ===" : "=== RECONCILED QUOTAS ===");
   for (const key of ["gemini", "codex", "claude_all", "claude_fable"]) {
     console.log(formatQuotaLine(key, quotas[key]));
@@ -74,6 +88,12 @@ async function cmdDaemon() {
     });
   }
 
+  const { acquireRouterLock, releaseRouterLock, describeHolder } = await import("./instance-lock.js");
+  const lock = await acquireRouterLock({ kind: "daemon" });
+  if (!lock.ok) {
+    console.error(`Not starting: ${describeHolder(lock.holder)} is already routing agents. The Paperclip plugin replaces the daemon; run only one.`);
+    process.exit(2);
+  }
   await appendLog("Quota router daemon started");
   while (!stopping) {
     let intervalSec = 180;
@@ -91,6 +111,7 @@ async function cmdDaemon() {
     if (stopping) break;
     await new Promise((resolve) => setTimeout(resolve, intervalSec * 1000));
   }
+  await releaseRouterLock();
   await appendLog("Quota router daemon stopped");
 }
 

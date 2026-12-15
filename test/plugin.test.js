@@ -130,6 +130,10 @@ test("plugin worker handles setup, snapshot, dry-run, reconcile, config change, 
 
   const plugin = createQuotaRouterPlugin({
     defaultPolicyPath: "/mock/policy.json",
+    // Never touch the real single-router lock file from tests.
+    acquireLock: async () => ({ ok: true }),
+    releaseLock: async () => {},
+    codeChanged: () => false,
     loadPolicy: async (p) => {
       if (p === "/missing/policy.json") {
         throw new Error('Policy file not found at "/missing/policy.json"');
