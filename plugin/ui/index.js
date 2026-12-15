@@ -529,6 +529,49 @@ function Select({ value, onChange, options, disabled }) {
   );
 }
 
+const ADVISOR_PROVIDER_LABELS = { codex: "Codex (ChatGPT)", claude: "Claude", gemini: "Gemini (Antigravity)" };
+
+/** Pick the model the AI analysis runs on, from the models available on this PC. */
+function AdvisorModelPicker({ s, busy, act }) {
+  const current = `${s.advisorProvider ?? "codex"}|${s.advisorModel}`;
+  const groups = Object.entries(s.available ?? {}).filter(([p, ids]) => ADVISOR_PROVIDER_LABELS[p] && Array.isArray(ids) && ids.length);
+  const known = groups.some(([p, ids]) => p === (s.advisorProvider ?? "codex") && ids.includes(s.advisorModel));
+  return h(
+    "span",
+    { style: { display: "inline-flex", alignItems: "center", gap: "6px", fontSize: "12px" } },
+    "AI model",
+    h(
+      "select",
+      {
+        value: current,
+        disabled: Boolean(busy),
+        title: "The analysis uses this model's subscription quota",
+        onChange: (e) => {
+          const [advisorProvider, ...rest] = e.target.value.split("|");
+          act("settings", { advisorProvider, advisorModel: rest.join("|") });
+        },
+        style: {
+          fontSize: "12px",
+          padding: "3px 6px",
+          borderRadius: "6px",
+          border: `1px solid ${BORDER}`,
+          backgroundColor: "transparent",
+          color: "var(--foreground, inherit)",
+          maxWidth: "260px",
+        },
+      },
+      !known && h("option", { value: current }, `${s.advisorModel} (${ADVISOR_PROVIDER_LABELS[s.advisorProvider ?? "codex"] ?? s.advisorProvider})`),
+      groups.map(([p, ids]) =>
+        h(
+          "optgroup",
+          { key: p, label: ADVISOR_PROVIDER_LABELS[p] },
+          ids.map((id) => h("option", { key: id, value: `${p}|${id}` }, id)),
+        ),
+      ),
+    ),
+  );
+}
+
 function ModelsPanel({ catalog, now, busy, act }) {
   const [hours, setHours] = useState(null);
   const [estimate, setEstimate] = useState(null);
@@ -625,6 +668,7 @@ function ModelsPanel({ catalog, now, busy, act }) {
           },
           busy === "analyze" ? "Analyzing…" : "Run AI analysis now",
         ),
+        h(AdvisorModelPicker, { s, busy, act }),
         h(Button, { disabled: busy, onClick: async () => setEstimate(await act("estimate", {}, { quiet: true })) }, "Estimate tokens"),
         h(Button, { disabled: busy || !s.enabled, onClick: () => act("scan", {}) }, busy === "scan" ? "Scanning…" : "Scan models now"),
       ),
@@ -635,7 +679,7 @@ function ModelsPanel({ catalog, now, busy, act }) {
           estimate?.estimatedTokens ? `Next run ≈ ${estimate.estimatedTokens.toLocaleString()} tokens on ${estimate.model}` : null,
           catalog.advisor.lastRunAt ? `Last run ${formatAgo(catalog.advisor.lastRunAt, now)}${catalog.advisor.runs[0]?.tokens ? ` · ${catalog.advisor.runs[0].tokens.toLocaleString()} tokens` : ""}` : "No AI runs yet",
           catalog.advisor.runCount ? `${catalog.advisor.totalTokens.toLocaleString()} tokens over ${catalog.advisor.runCount} runs` : null,
-          `uses ${s.advisorModel}`,
+          `uses ${s.advisorModel} on your ${ADVISOR_PROVIDER_LABELS[s.advisorProvider ?? "codex"] ?? s.advisorProvider} subscription`,
         ]
           .filter(Boolean)
           .join(" · "),
