@@ -694,7 +694,7 @@ export function runCatalogAction(kind, params = {}, {
         break;
       }
       case "settings":
-        nextPolicy = await updateSettings({ policy, policyPath, patch: params, save: deps.save });
+        nextPolicy = await updateSettings({ policy, policyPath, patch: params, save: deps.save, available: catalog.available });
         await deps.log(`CATALOG settings changed: ${JSON.stringify(params)}`);
         break;
       case "set-priority": {
@@ -730,7 +730,12 @@ export function runCatalogAction(kind, params = {}, {
           stats: modelRunStats(runs, agentsById),
           quotas: state.quotas,
         });
-        result = { estimatedTokens: estimateAdvisorTokens(prompt, catalog.advisorRuns), model: catalogSettings(policy).advisor.model };
+        const adv = catalogSettings(policy).advisor;
+        result = {
+          estimatedTokens: estimateAdvisorTokens(prompt, catalog.advisorRuns.filter((r) => (r.model ?? adv.model) === adv.model)),
+          model: adv.model,
+          provider: adv.provider ?? "codex",
+        };
         break;
       }
       case "analyze": {
@@ -766,6 +771,8 @@ export function buildCatalogView(policy, catalogState, agentsById = new Map()) {
       trigger: settings.advisor.trigger,
       everyHours: settings.advisor.everyHours,
       advisorModel: settings.advisor.model,
+      advisorProvider: settings.advisor.provider ?? "codex",
+      available: catalog.available ?? {},
       protectedModels: settings.protectedModels,
     },
     models: policy.models,

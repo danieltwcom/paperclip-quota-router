@@ -429,32 +429,122 @@ export function normalizeAdvisorChanges(changes) {
   return out;
 }
 
+export const ADVISOR_PROVIDERS = ["codex", "claude", "gemini"];
+
+/**
+ * The advisor schema for one provider. Gemini's function-calling schema rejects
+ * an empty string in an enum, so there `provider` is a free string (described
+ * instead); normalizeAdvisorChanges validates it either way.
+ */
+export function advisorSchemaFor(provider) {
+  if (provider !== "gemini") return ADVISOR_SCHEMA;
+  const items = ADVISOR_SCHEMA.properties.changes.items;
+  return {
+    ...ADVISOR_SCHEMA,
+    properties: {
+      ...ADVISOR_SCHEMA.properties,
+      changes: {
+        ...ADVISOR_SCHEMA.properties.changes,
+        items: {
+          ...items,
+          properties: {
+            ...items.properties,
+            provider: { type: "string", description: `One of ${PROVIDERS.join(", ")}, or "" for role-group changes` },
+          },
+        },
+      },
+    },
+  };
+}
+
+/**
+ * The CLI call for one AI analysis on the chosen provider and model. Every
+ * provider returns schema-checked JSON: Codex writes it to a file, Claude Code
+ * and Antigravity print it as `structured_output` with `--output-format json`.
+ */
+export function advisorCommand({ provider, model, commands, prompt, schemaPath, outPath, timeoutSec }) {
+  if (provider === "codex") {
+    return {
+      command: commands.codex,
+      args: ["exec", "-m", model, "--skip-git-repo-check", "--ephemeral", "--sandbox", "read-only", "--output-schema", schemaPath, "-o", outPath, "-"],
+      input: prompt,
+    };
+  }
+  const schema = JSON.stringify(advisorSchemaFor(provider));
+  if (provider === "claude") {
+    return {
+      command: commands.claude,
+      args: ["-p", "--model", model, "--output-format", "json", "--json-schema", schema, "--tools", "", "--no-session-persistence"],
+      input: prompt,
+    };
+  }
+  if (provider === "gemini") {
+    return {
+      command: commands.agy,
+      args: ["--print", prompt, "--model", model, "--output-format", "json", "--json-schema", schema, "--print-timeout", `${Math.max(60, timeoutSec - 15)}s`],
+      input: null,
+    };
+  }
+  throw new Error(`AI analysis supports ${ADVISOR_PROVIDERS.join(", ")} (got "${provider}")`);
+}
+
+/** Pull the structured result and token count out of Claude Code / Antigravity JSON output. */
+export function parseStructuredCliOutput(stdout) {
+  const text = String(stdout ?? "").trim();
+  const start = text.indexOf("{");
+  if (start < 0) throw new Error("no JSON in output");
+  const out = JSON.parse(text.slice(start));
+  if (out.is_error || (out.status && out.status !== "SUCCESS")) {
+    throw new Error(String(out.result ?? out.error ?? out.status ?? "model reported an error").slice(0, 200));
+  }
+  let data = out.structured_output;
+  if (!data) {
+    const body = out.result ?? out.response;
+    data = typeof body === "string" ? JSON.parse(body) : body;
+  }
+  const u = out.usage ?? {};
+  const tokens =
+    typeof u.total_tokens === "number"
+      ? u.total_tokens
+      : ["input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens"].reduce((n, k) => n + (Number(u[k]) || 0), 0) || null;
+  return { data, tokens };
+}
+
 export async function runAdvisor({ prompt, settings, commands, run = runCli, nowMs = Date.now() }) {
   const advisor = settings.advisor;
-  if (advisor.provider !== "codex") {
-    return { ok: false, error: `AI analysis supports provider "codex" only (got "${advisor.provider}")`, tokens: null };
-  }
+  const provider = advisor.provider ?? "codex";
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "quota-router-advisor-"));
   const schemaPath = path.join(dir, "schema.json");
   const outPath = path.join(dir, "out.json");
+  const timeoutSec = advisor.timeoutSec ?? 240;
   try {
-    await fs.writeFile(schemaPath, JSON.stringify(ADVISOR_SCHEMA), "utf8");
-    const res = await run(
-      commands.codex,
-      ["exec", "-m", advisor.model, "--skip-git-repo-check", "--ephemeral", "--sandbox", "read-only", "--output-schema", schemaPath, "-o", outPath, "-"],
-      { input: prompt, timeoutMs: (advisor.timeoutSec ?? 240) * 1000, cwd: dir },
-    );
-    const tokens = parseCodexTokens(`${res.stdout}\n${res.stderr}`);
-    if (res.code !== 0) {
-      return { ok: false, error: res.timedOut ? "AI analysis timed out" : `codex exited ${res.code}`, tokens };
+    let cmd;
+    try {
+      cmd = advisorCommand({ provider, model: advisor.model, commands, prompt, schemaPath, outPath, timeoutSec });
+    } catch (err) {
+      return { ok: false, error: err.message, tokens: null };
     }
-    const raw = await fs.readFile(outPath, "utf8");
-    const parsed = JSON.parse(raw);
+    if (!cmd.command) return { ok: false, error: `no ${provider} CLI path configured (policy.commands)`, tokens: null };
+    if (provider === "codex") await fs.writeFile(schemaPath, JSON.stringify(ADVISOR_SCHEMA), "utf8");
+    const res = await run(cmd.command, cmd.args, { input: cmd.input, timeoutMs: timeoutSec * 1000, cwd: dir });
+    let tokens = provider === "codex" ? parseCodexTokens(`${res.stdout}\n${res.stderr}`) : null;
+    if (res.code !== 0) {
+      const last = String(res.stderr || res.stdout).trim().split(/\r?\n/).slice(-1)[0]?.slice(0, 160) ?? "";
+      return { ok: false, error: res.timedOut ? "AI analysis timed out" : `${provider} exited ${res.code}${last ? `: ${last}` : ""}`, tokens };
+    }
+    let parsed;
+    if (provider === "codex") {
+      parsed = JSON.parse(await fs.readFile(outPath, "utf8"));
+    } else {
+      const out = parseStructuredCliOutput(res.stdout);
+      parsed = out.data;
+      tokens = out.tokens;
+    }
     return {
       ok: true,
       at: iso(nowMs),
-      summary: String(parsed.summary ?? ""),
-      changes: normalizeAdvisorChanges(parsed.changes),
+      summary: String(parsed?.summary ?? ""),
+      changes: normalizeAdvisorChanges(parsed?.changes),
       tokens,
     };
   } catch (err) {
@@ -705,7 +795,7 @@ export async function analyzeOnce({ policy, catalog, agentsById, runs, quotas, t
     advisedKeys: [...new Set([...(catalog.advisedKeys ?? []), ...(catalog.newModels ?? []).map((m) => `${m.provider}:${m.id}`)])],
     advisorRuns: pushCapped(
       catalog.advisorRuns,
-      { at: iso(nowMs), trigger, model: settings.advisor.model, ok: result.ok, tokens: result.tokens ?? null, error: result.ok ? null : result.error },
+      { at: iso(nowMs), trigger, provider: settings.advisor.provider ?? "codex", model: settings.advisor.model, ok: result.ok, tokens: result.tokens ?? null, error: result.ok ? null : result.error },
       MAX_ADVISOR_RUNS,
     ),
   };
@@ -900,7 +990,7 @@ export async function rollbackNow({ policy, policyPath, catalog, nowMs = Date.no
   };
 }
 
-export async function updateSettings({ policy, policyPath, patch, save = savePolicy }) {
+export async function updateSettings({ policy, policyPath, patch, save = savePolicy, available = null }) {
   const allowed = {};
   if (patch.mode !== undefined) {
     if (!["manual", "auto"].includes(patch.mode)) throw new Error('mode must be "manual" or "auto"');
@@ -912,6 +1002,17 @@ export async function updateSettings({ policy, policyPath, patch, save = savePol
   if (patch.trigger !== undefined) {
     if (!["manual", "new_models", "schedule"].includes(patch.trigger)) throw new Error("trigger must be manual, new_models or schedule");
     advisor.trigger = patch.trigger;
+  }
+  if (patch.advisorProvider !== undefined || patch.advisorModel !== undefined) {
+    const provider = patch.advisorProvider ?? advisor.provider ?? "codex";
+    const model = String(patch.advisorModel ?? "").trim();
+    if (!ADVISOR_PROVIDERS.includes(provider)) throw new Error(`AI model provider must be one of ${ADVISOR_PROVIDERS.join(", ")}`);
+    if (!/^[\w.:@/-]{2,80}$/.test(model)) throw new Error("Pick an AI model");
+    if (available && Array.isArray(available[provider]) && available[provider].length && !available[provider].includes(model)) {
+      throw new Error(`${model} is not in the ${provider} models available on this PC`);
+    }
+    advisor.provider = provider;
+    advisor.model = model;
   }
   if (patch.everyHours !== undefined) {
     const h = Number(patch.everyHours);

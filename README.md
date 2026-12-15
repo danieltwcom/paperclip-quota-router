@@ -156,6 +156,10 @@ Instead of writing a fallback chain for every agent, `policy.json` can hold one 
 
 The dashboard widget's **Models** tab shows the table, role groups, pending suggestions (with the agents each would change), rollout progress, the change history, AI run token usage, and the mode / trigger / off switches.
 
+## Choosing the AI analysis model
+
+The AI analysis (Models tab → **Run AI analysis now**, or the schedule) runs on the model in `catalog.advisor` (default Codex `gpt-6-luna`). Pick another from the **AI model** dropdown next to the button; it lists the Codex, Claude and Gemini (Antigravity) models found on this PC and saves `catalog.advisor.provider` and `catalog.advisor.model` to `policy.json`. Every provider returns schema-checked JSON (Codex `--output-schema`, Claude Code and Antigravity `--output-format json --json-schema`). The analysis uses the chosen model's subscription quota; token counts are recorded per run.
+
 ## Usage forecasting
 
 **`"forecast"`** (default on): every check records each subscription's usage (`usageHistory` in the state file, 48 h kept, one sample per 5 min; cached Claude readings are recorded at the time they were read). The burn rate is a least-squares fit over the last 3 h. If a pool is on track to reach the hard limit within `leadHours` (default 2 h) **and before it resets**, it counts as soft pressure for every agent on it: they move to a healthy same-rank peer now, instead of failing at the limit later. Forecasting never forces a quality-rank downgrade; with no healthy peer the agent stays. Settings: `enabled`, `leadHours`, `windowHours`, `minSamples`, `minSpanMinutes`, `minRatePerHour`.
