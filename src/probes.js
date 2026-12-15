@@ -33,6 +33,23 @@ function maxUsed(fiveHourUsedPct, weeklyUsedPct) {
   return vals.length > 0 ? Math.max(...vals) : null;
 }
 
+const WINDOW_ORDER = { "5h": 0, "7d": 1 };
+
+/** Drop empty entries and order usage windows short -> long. */
+function sortWindows(windows) {
+  return windows
+    .filter(Boolean)
+    .sort((a, b) => (WINDOW_ORDER[a.key] ?? 9) - (WINDOW_ORDER[b.key] ?? 9));
+}
+
+/** Label a provider window by its length: <= 6 h is "5h", >= 6 d is "7d", else "<n>h". */
+export function windowKeyFromSeconds(seconds, fallback) {
+  if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds <= 0) return fallback;
+  if (seconds <= 6 * 3600) return "5h";
+  if (seconds >= 6 * 24 * 3600) return "7d";
+  return `${Math.round(seconds / 3600)}h`;
+}
+
 function pickEarliestReset(...candidates) {
   const parsed = candidates
     .map((c) => {
@@ -64,6 +81,8 @@ export function parseAgyUsageOutput(text) {
   let weeklyUsedPct = null;
   let fiveReset = null;
   let weeklyReset = null;
+  // Other Antigravity pools (e.g. "Claude and GPT models"), informational only.
+  const otherPools = new Map();
 
   for (const rawLine of text.split(/\r?\n/)) {
     const line = rawLine.trim();
@@ -71,21 +90,30 @@ export function parseAgyUsageOutput(text) {
     const cols = line.split("\t").map((c) => c.trim());
     if (cols.length < 3) continue;
     const [bucketLabel, windowLabel, valRaw, resetRaw] = cols;
-    if (!/^gemini\b/i.test(bucketLabel)) continue;
     if (/disabled/i.test(valRaw)) continue;
     const match = /(\d+(?:\.\d+)?)\s*%/.exec(valRaw);
     if (!match) continue;
     const remainingPct = Math.max(0, Math.min(100, Number(match[1])));
     const usedPct = Math.round((100 - remainingPct) * 10) / 10;
+    const windowKey = /five\s*hour/i.test(windowLabel) ? "5h" : /weekly/i.test(windowLabel) ? "7d" : null;
+    if (!windowKey) continue;
 
-    if (/five\s*hour/i.test(windowLabel)) {
+    if (!/^gemini\b/i.test(bucketLabel)) {
+      const pool = otherPools.get(bucketLabel) ?? { name: bucketLabel, windows: [] };
+      pool.windows.push({ key: windowKey, usedPct, resetAt: isoFromEpochOrString(resetRaw) });
+      otherPools.set(bucketLabel, pool);
+      continue;
+    }
+
+    if (windowKey === "5h") {
       fiveHourUsedPct = usedPct;
       if (resetRaw) fiveReset = resetRaw;
-    } else if (/weekly/i.test(windowLabel)) {
+    } else {
       weeklyUsedPct = usedPct;
       if (resetRaw) weeklyReset = resetRaw;
     }
   }
+  const pools = [...otherPools.values()].map((p) => ({ ...p, windows: sortWindows(p.windows) }));
 
   const worstUsedPct = maxUsed(fiveHourUsedPct, weeklyUsedPct);
   if (worstUsedPct === null) {
@@ -112,6 +140,11 @@ export function parseAgyUsageOutput(text) {
       weeklyReset,
       fiveReset,
     ),
+    windows: sortWindows([
+      fiveHourUsedPct !== null && { key: "5h", usedPct: fiveHourUsedPct, resetAt: isoFromEpochOrString(fiveReset) },
+      weeklyUsedPct !== null && { key: "7d", usedPct: weeklyUsedPct, resetAt: isoFromEpochOrString(weeklyReset) },
+    ]),
+    details: pools.length > 0 ? { pools } : undefined,
   };
 }
 
@@ -161,12 +194,29 @@ export function parseCodexUsageResponse(body) {
   }
 
   const rate = body.rate_limit && typeof body.rate_limit === "object" ? body.rate_limit : {};
-  const fiveHourUsedPct = num(rate.primary_window?.used_percent);
-  const weeklyUsedPct = num(rate.secondary_window?.used_percent);
+  // Window lengths vary by plan (Pro has only a weekly window), so classify each
+  // window by limit_window_seconds instead of assuming primary=5h, secondary=7d.
+  const windows = sortWindows(
+    [
+      ["primary_window", "5h"],
+      ["secondary_window", "7d"],
+    ].map(([field, fallback]) => {
+      const w = rate[field];
+      const usedPct = num(w?.used_percent);
+      if (!w || usedPct === null) return null;
+      return {
+        key: windowKeyFromSeconds(num(w.limit_window_seconds), fallback),
+        usedPct,
+        resetAt: isoFromEpochOrString(w.reset_at),
+      };
+    }),
+  );
+  const fiveHourUsedPct = windows.find((w) => w.key === "5h")?.usedPct ?? null;
+  const weeklyUsedPct = windows.find((w) => w.key === "7d")?.usedPct ?? null;
   const allowed = typeof rate.allowed === "boolean" ? rate.allowed : null;
   const limitReached = typeof rate.limit_reached === "boolean" ? rate.limit_reached : null;
 
-  let worstUsedPct = maxUsed(fiveHourUsedPct, weeklyUsedPct);
+  let worstUsedPct = windows.length > 0 ? Math.max(...windows.map((w) => w.usedPct)) : null;
   if (limitReached === true || allowed === false) {
     worstUsedPct = Math.max(worstUsedPct ?? 0, 100);
   }
@@ -196,7 +246,31 @@ export function parseCodexUsageResponse(body) {
     weeklyUsedPct,
     worstUsedPct,
     resetAt: pickEarliestReset(rate.primary_window?.reset_at, rate.secondary_window?.reset_at),
+    windows,
+    details: codexDetails(body),
   };
+}
+
+/** Per-model availability and credit balance from wham/usage (informational). */
+function codexDetails(body) {
+  const models =
+    body.model_usage && typeof body.model_usage === "object" && !Array.isArray(body.model_usage)
+      ? Object.entries(body.model_usage).map(([id, m]) => ({
+          id,
+          available: typeof m?.available === "boolean" ? m.available : null,
+          availableAt: isoFromEpochOrString(m?.available_at),
+        }))
+      : [];
+  const c = body.credits && typeof body.credits === "object" ? body.credits : null;
+  const credits = c
+    ? {
+        hasCredits: Boolean(c.has_credits),
+        unlimited: Boolean(c.unlimited),
+        balance: c.balance ?? null,
+      }
+    : null;
+  if (models.length === 0 && !credits) return undefined;
+  return { models, credits };
 }
 
 export async function probeCodexQuota(
@@ -301,6 +375,17 @@ export function parseClaudeUsageResponse(body) {
           weeklyUsedPct,
           worstUsedPct: allWorst,
           resetAt: allResetAt,
+          windows: sortWindows([
+            fiveHourUsedPct !== null
+              ? { key: "5h", usedPct: fiveHourUsedPct, resetAt: isoFromEpochOrString(body.five_hour?.resets_at ?? sessionEntry?.resets_at) }
+              : Object.hasOwn(body, "five_hour") && { key: "5h", usedPct: 0, resetAt: null, idle: true },
+            weeklyUsedPct !== null && {
+              key: "7d",
+              usedPct: weeklyUsedPct,
+              resetAt: isoFromEpochOrString(body.seven_day?.resets_at ?? weeklyAllEntry?.resets_at),
+            },
+          ]),
+          details: claudeDetails(body, limits),
         };
 
   const fableEntry = limits.find((l) => {
@@ -319,6 +404,9 @@ export function parseClaudeUsageResponse(body) {
           weeklyUsedPct: fablePct,
           worstUsedPct: Math.max(fablePct, allWorst ?? 0),
           resetAt: isoFromEpochOrString(fableEntry?.resets_at) ?? allResetAt,
+          windows: [{ key: "7d", usedPct: fablePct, resetAt: isoFromEpochOrString(fableEntry?.resets_at) ?? allResetAt }],
+          // Fable runs are also capped by the all-models limit.
+          cappedByAllPct: allWorst,
         }
       : claudeAll.ok
         ? {
@@ -335,6 +423,36 @@ export function parseClaudeUsageResponse(body) {
           };
 
   return { claude_all: claudeAll, claude_fable: claudeFable };
+}
+
+/**
+ * Informational Claude details: every model-scoped weekly limit, where the
+ * weekly usage went (Claude Code / chat / ...), and whether extra usage is on.
+ */
+function claudeDetails(body, limits) {
+  const scoped = limits
+    .filter((l) => l && l.kind === "weekly_scoped")
+    .map((l) => ({
+      name: l.scope?.model?.display_name || l.scope?.model?.id || l.scope?.surface || "Scoped limit",
+      usedPct: num(l.percent_precise) ?? num(l.percent),
+      resetAt: isoFromEpochOrString(l.resets_at),
+      severity: typeof l.severity === "string" ? l.severity : null,
+    }))
+    .filter((l) => l.usedPct !== null);
+  const rows = Array.isArray(body.seven_day_breakdown?.rows) ? body.seven_day_breakdown.rows : [];
+  const breakdown = rows
+    .map((r) => ({
+      name: r?.display_name || r?.key || "Other",
+      pctOfLimit: num(r?.percent_of_limit),
+      sharePct: num(r?.percent),
+    }))
+    .filter((r) => (r.pctOfLimit ?? 0) > 0 || (r.sharePct ?? 0) > 0);
+  const extra = body.extra_usage && typeof body.extra_usage === "object" ? body.extra_usage : null;
+  return {
+    scoped,
+    breakdown,
+    extraUsageEnabled: extra ? Boolean(extra.is_enabled) : null,
+  };
 }
 
 /** Parse a Retry-After header (seconds or HTTP date) into whole seconds, or null. */
