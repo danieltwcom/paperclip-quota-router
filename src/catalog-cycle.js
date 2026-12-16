@@ -18,6 +18,7 @@ import path from "node:path";
 
 import {
   ADAPTER_PROVIDERS,
+  DEFAULT_CATALOG_SETTINGS,
   GROUP_OPS,
   MODEL_OPS,
   PROVIDER_ADAPTERS,
@@ -458,6 +459,30 @@ export function advisorSchemaFor(provider) {
 }
 
 /**
+ * Antigravity's `--print` runs a full agent: left alone it web-searches every
+ * model name in the prompt (18 searches, ~5 minutes, 100k+ tokens in one run)
+ * and overruns the time limit. runAdvisor writes this custom agent into the
+ * run's own folder and selects it with `--agent`, so the model answers from the
+ * prompt alone. `finish` is the one tool kept: Antigravity returns the
+ * schema-checked JSON through it.
+ */
+export const AGY_ADVISOR_AGENT = "quota-router-advisor";
+export const AGY_ADVISOR_AGENT_FILE = [
+  "---",
+  `name: ${AGY_ADVISOR_AGENT}`,
+  "description: Quota router AI analysis. Answers from the prompt alone, with no tools.",
+  "excludeDefaultComponents: true",
+  "tools:",
+  "  - finish",
+  "mainAgent: true",
+  "subagent: false",
+  "---",
+  "",
+  "Answer only from the information in the user's message. You have no tools to look anything up.",
+  "",
+].join("\n");
+
+/**
  * The CLI call for one AI analysis on the chosen provider and model. Every
  * provider returns schema-checked JSON: Codex writes it to a file, Claude Code
  * and Antigravity print it as `structured_output` with `--output-format json`.
@@ -481,7 +506,7 @@ export function advisorCommand({ provider, model, commands, prompt, schemaPath, 
   if (provider === "gemini") {
     return {
       command: commands.agy,
-      args: ["--print", prompt, "--model", model, "--output-format", "json", "--json-schema", schema, "--print-timeout", `${Math.max(60, timeoutSec - 15)}s`],
+      args: ["--print", prompt, "--agent", AGY_ADVISOR_AGENT, "--model", model, "--output-format", "json", "--json-schema", schema, "--print-timeout", `${Math.max(60, timeoutSec - 15)}s`],
       input: null,
     };
   }
@@ -516,7 +541,7 @@ export async function runAdvisor({ prompt, settings, commands, run = runCli, now
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "quota-router-advisor-"));
   const schemaPath = path.join(dir, "schema.json");
   const outPath = path.join(dir, "out.json");
-  const timeoutSec = advisor.timeoutSec ?? 240;
+  const timeoutSec = advisor.timeoutSec ?? DEFAULT_CATALOG_SETTINGS.advisor.timeoutSec;
   try {
     let cmd;
     try {
@@ -526,6 +551,11 @@ export async function runAdvisor({ prompt, settings, commands, run = runCli, now
     }
     if (!cmd.command) return { ok: false, error: `no ${provider} CLI path configured (policy.commands)`, tokens: null };
     if (provider === "codex") await fs.writeFile(schemaPath, JSON.stringify(ADVISOR_SCHEMA), "utf8");
+    if (provider === "gemini") {
+      const agentsDir = path.join(dir, ".agents", "agents");
+      await fs.mkdir(agentsDir, { recursive: true });
+      await fs.writeFile(path.join(agentsDir, `${AGY_ADVISOR_AGENT}.md`), AGY_ADVISOR_AGENT_FILE, "utf8");
+    }
     const res = await run(cmd.command, cmd.args, { input: cmd.input, timeoutMs: timeoutSec * 1000, cwd: dir });
     let tokens = provider === "codex" ? parseCodexTokens(`${res.stdout}\n${res.stderr}`) : null;
     if (res.code !== 0) {

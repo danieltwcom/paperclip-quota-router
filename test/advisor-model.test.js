@@ -20,7 +20,7 @@ test("each provider gets a structured-output command", () => {
   assert.deepEqual(claude.args.slice(0, 5), ["-p", "--model", "claude-sonnet-5-5", "--output-format", "json"]);
   assert.ok(claude.args.includes("--json-schema") && claude.input === "P");
   const gem = advisorCommand({ ...base, provider: "gemini", model: "gemini-4-neon-high", commands });
-  assert.deepEqual(gem.args.slice(0, 4), ["--print", "P", "--model", "gemini-4-neon-high"]);
+  assert.deepEqual(gem.args.slice(0, 6), ["--print", "P", "--agent", "quota-router-advisor", "--model", "gemini-4-neon-high"]);
   assert.equal(gem.input, null);
   assert.throws(() => advisorCommand({ ...base, provider: "mistral", model: "x", commands }), /supports codex, claude, gemini/);
 });
@@ -81,4 +81,37 @@ test("Gemini gets a schema without empty enum values (its API rejects them)", as
   assert.equal(hasEmptyEnum(ADVISOR_SCHEMA), true);
   assert.equal(hasEmptyEnum(advisorSchemaFor("gemini")), false);
   assert.equal(advisorSchemaFor("claude"), ADVISOR_SCHEMA);
+});
+
+test("Gemini runs as a no-tools agent written into the run folder, so it cannot web-search", async () => {
+  const { AGY_ADVISOR_AGENT } = await import("../src/catalog-cycle.js");
+  let agentFile = null;
+  const res = await runAdvisor({
+    prompt: "P",
+    settings: settingsFor("gemini", "gemini-pro-orchestrator-neon"),
+    commands,
+    run: async (cmd, args, opts) => {
+      assert.equal(args[args.indexOf("--agent") + 1], AGY_ADVISOR_AGENT);
+      agentFile = fs.readFileSync(path.join(opts.cwd, ".agents", "agents", `${AGY_ADVISOR_AGENT}.md`), "utf8");
+      return { code: 0, stdout: JSON.stringify({ status: "SUCCESS", structured_output: ANSWER, usage: { total_tokens: 7 } }), stderr: "" };
+    },
+  });
+  assert.equal(res.ok, true);
+  assert.match(agentFile, new RegExp(`^---\\nname: ${AGY_ADVISOR_AGENT}\\n`));
+  assert.match(agentFile, /excludeDefaultComponents: true\ntools:\n  - finish\n/);
+  assert.doesNotMatch(agentFile, /search_web|read_url/);
+});
+
+test("AI analysis allows 10 minutes by default (Gemini's Orchestrator model alone thinks for ~4)", async () => {
+  let seen = null;
+  await runAdvisor({
+    prompt: "P",
+    settings: { advisor: { provider: "gemini", model: "gemini-pro-orchestrator-neon" } },
+    commands,
+    run: async (cmd, args, opts) => {
+      seen = { timeoutMs: opts.timeoutMs, printTimeout: args[args.indexOf("--print-timeout") + 1] };
+      return { code: 0, stdout: JSON.stringify({ status: "SUCCESS", structured_output: ANSWER }), stderr: "" };
+    },
+  });
+  assert.deepEqual(seen, { timeoutMs: 600_000, printTimeout: "585s" });
 });

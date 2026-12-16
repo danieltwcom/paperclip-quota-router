@@ -142,6 +142,7 @@ Instead of writing a fallback chain for every agent, `policy.json` can hold one 
 | `scanIntervalHours` | `6` | How often to list available models (no AI, no tokens). Sources: each Paperclip adapter's list, plus the providers directly — Anthropic `GET /v1/models` with the Claude Code sign-in, the Codex CLI's `~/.codex/models_cache.json`, and `agy models`. Models only the provider offers are labelled "not yet in Paperclip" |
 | `advisor.trigger` | `"new_models"` | When AI analysis runs: `manual` (dashboard button only), `new_models`, or `schedule` (every `advisor.everyHours`) |
 | `advisor.model` | `gpt-6-luna` | Cheap model run through `codex exec`; tokens per run are recorded and shown |
+| `advisor.timeoutSec` | `600` | Time limit for one AI analysis run |
 | `protectedModels` | `[]` | Models suggestions may never retire, hold or re-rank |
 | `keepOnModel` | `{}` | `{ "claude-fable-5-2": ["<agent id>"] }`: suggestions may never move these agents' first choice off that model (usage-limit failover still applies) |
 | `rollout` | canary 3 runs / 24 h, 3 switches per check, rollback after 2 failures in 5 runs | Rollout guardrails |
@@ -159,6 +160,8 @@ The dashboard widget's **Models** tab shows the table, role groups, pending sugg
 ## Choosing the AI analysis model
 
 The AI analysis (Models tab → **Run AI analysis now**, or the schedule) runs on the model in `catalog.advisor` (default Codex `gpt-6-luna`). Pick another from the **AI model** dropdown next to the button; it lists the Codex, Claude and Gemini (Antigravity) models found on this PC and saves `catalog.advisor.provider` and `catalog.advisor.model` to `policy.json`. Every provider returns schema-checked JSON (Codex `--output-schema`, Claude Code and Antigravity `--output-format json --json-schema`). The analysis uses the chosen model's subscription quota; token counts are recorded per run.
+
+The analysis answers from the data in its prompt, with no tools: Claude Code runs with `--tools ""`, and Antigravity runs as a no-tools custom agent (`--agent quota-router-advisor`, written into the run's temporary folder), because Antigravity's default agent otherwise web-searches every model name and overruns the time limit. Gemini's Orchestrator models think for about 4 minutes per run (~37k tokens); Gemini 4 Neon (High) takes under a minute (~11k tokens).
 
 ## Usage forecasting
 

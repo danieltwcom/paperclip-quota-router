@@ -29,7 +29,7 @@ export const DEFAULT_CATALOG_SETTINGS = {
   scanIntervalHours: 6,
   // AI analysis. trigger: "manual" (only the dashboard button), "new_models"
   // (also when discovery finds a new model) or "schedule" (also every everyHours).
-  advisor: { provider: "codex", model: "gpt-6-luna", timeoutSec: 240, trigger: "new_models", everyHours: 24 },
+  advisor: { provider: "codex", model: "gpt-6-luna", timeoutSec: 600, trigger: "new_models", everyHours: 24 },
   smokeTest: { timeoutSec: 180, maxAgeHours: 72 },
   protectedModels: [],
   // { "<model id>": ["<agent id>", ...] }: suggestions may never move these agents'
