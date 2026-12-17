@@ -207,7 +207,7 @@ test("plugin UI bundle preserves unminified bare ESM imports and exports QuotaRo
   assert.equal(uiSource.includes(' from "@paperclipai/plugin-sdk/ui"'), true);
   assert.match(uiSource, /export\s+function\s+QuotaRouterDashboardWidget\s*\(/);
   assert.match(uiSource, /export\s+function\s+QuotaRouterSettingsPage\s*\(/);
-  assert.match(uiSource, /linkProps\(SETTINGS_ROUTE\)/);
+  assert.match(uiSource, /linkProps\(href\)/);
   assert.match(uiSource, /const SETTINGS_ROUTE = "\/quota-router";/);
 });
 
@@ -239,6 +239,37 @@ test("plugin worker serves the settings page: config data, preview and apply (ap
     assert.deepEqual(calls.map((c) => c.kind), ["config-read", "config-preview", "config-apply"]);
     assert.deepEqual(calls[2].params, { view: { a: 1 }, baseVersion: "v1", confirmWarnings: true });
     assert.equal(calls[0].policyPath, "/mock/policy.json");
+  } finally {
+    await plugin.definition.onShutdown();
+  }
+});
+
+test("plugin snapshot carries the company's URL prefix for the Configure link (looked up once)", async () => {
+  let lookups = 0;
+  const plugin = createQuotaRouterPlugin({
+    defaultPolicyPath: "/mock/policy.json",
+    acquireLock: async () => ({ ok: true }),
+    releaseLock: async () => {},
+    codeChanged: () => false,
+    loadPolicy: async () => examplePolicy,
+    loadState: async () => ({ lastCheckedAt: new Date().toISOString(), quotas: { codex: { ok: true, worstUsedPct: 1 } }, history: [] }),
+    fetchAgents: async () => [],
+    inspectStatus: async () => ({ policy: examplePolicy, quotas: {}, agentsById: new Map(), savedState: {} }),
+    runReconcileOnce: async () => ({ policy: examplePolicy, quotas: {}, decisions: [] }),
+    fetchCompany: async () => {
+      lookups += 1;
+      return { id: examplePolicy.companyId, issuePrefix: "dus" };
+    },
+    appendLog: async () => {},
+  });
+  const harness = createTestHarness({ manifest });
+  await plugin.definition.setup(harness.ctx);
+  try {
+    const a = await harness.getData("snapshot", {});
+    const b = await harness.getData("snapshot", {});
+    assert.equal(a.companyPrefix, "DUS");
+    assert.equal(b.companyPrefix, "DUS");
+    assert.equal(lookups, 1);
   } finally {
     await plugin.definition.onShutdown();
   }

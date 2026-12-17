@@ -90,6 +90,19 @@ export function createQuotaRouterPlugin(deps = {}) {
         return res.ok ? res.json() : null;
       }),
   };
+  // The company's URL prefix (e.g. "DUS"), for links to the settings page. The
+  // dashboard widget's host context has no company prefix, so ask Paperclip once.
+  const companyPrefixes = new Map();
+  async function companyPrefixFor(policy) {
+    const key = `${policy?.paperclipBaseUrl}|${policy?.companyId}`;
+    if (!policy?.companyId) return null;
+    if (companyPrefixes.has(key)) return companyPrefixes.get(key);
+    const company = await api.fetchCompany(policy.paperclipBaseUrl, policy.companyId).catch(() => null);
+    const prefix = typeof company?.issuePrefix === "string" && company.issuePrefix.trim() ? company.issuePrefix.trim().toUpperCase() : null;
+    if (prefix) companyPrefixes.set(key, prefix);
+    return prefix;
+  }
+
   let alertsBlockedUntil = 0;
   let alertsLastError = null;
 
@@ -357,7 +370,8 @@ export function createQuotaRouterPlugin(deps = {}) {
       }
 
       lastError = null;
-      return api.buildDashboardSnapshot({
+      const companyPrefix = await companyPrefixFor(policy);
+      const snapshot = api.buildDashboardSnapshot({
         policy,
         quotas,
         agentsById,
@@ -372,6 +386,7 @@ export function createQuotaRouterPlugin(deps = {}) {
           lastRunSummary,
         },
       });
+      return { ...snapshot, companyPrefix };
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       lastError = message;
