@@ -11,8 +11,11 @@ import { attachForecasts, forecastSettings, recordUsageSamples, sparkline } from
 import { applyConfigEdit, previewConfig, readConfig } from "./config-actions.js";
 import {
   acceptEnrolled,
-  analyzeOnce,
+  applySuggestion,
   approveSuggestion,
+  catalogWorkDue,
+  recordAnalysis,
+  runAnalysis,
   buildAdvisorPrompt,
   discoverModels,
   estimateAdvisorTokens,
@@ -127,8 +130,137 @@ function redactQuotaError(q) {
   return { ...q };
 }
 
-export function runReconcileOnce(opts = {}) {
-  return withRouterLock(() => reconcileUnlocked(opts));
+/**
+ * One router check. The quick part (quotas, switching) runs under the lock;
+ * a model scan or AI analysis that is due then starts in the background
+ * (res.catalogWork, a promise; null when nothing is due or one is running).
+ */
+export async function runReconcileOnce(opts = {}) {
+  const res = await withRouterLock(() => reconcileUnlocked({ ...opts, skipSlowCatalog: opts.dryRun ? false : true }));
+  res.catalogWork = opts.dryRun ? null : startCatalogWork({ ...opts, trigger: "schedule" });
+  return res;
+}
+
+// ---------------------------------------------------------------------------
+// Background catalog work: model scans and AI analysis. The slow calls run
+// without the router lock; only the short save at the end waits for it.
+// ---------------------------------------------------------------------------
+
+let catalogJob = null;
+
+/** The scan or analysis running now, if any: { kind, trigger, startedAt }. */
+export function catalogWorkStatus() {
+  return catalogJob ? { kind: catalogJob.kind, trigger: catalogJob.trigger, startedAt: catalogJob.startedAt } : null;
+}
+
+/**
+ * Start a scan and/or AI analysis in the background when due (or when forced
+ * from the dashboard). Returns the job's promise, or null when nothing is due.
+ * A job already running is returned as is. The promise never rejects: it
+ * resolves to { scan, analysis, policyChanged, error }.
+ */
+export function startCatalogWork({
+  policyPath = DEFAULT_POLICY_PATH,
+  statePath = DEFAULT_STATE_PATH,
+  logPath = DEFAULT_LOG_PATH,
+  catalogOverrides = {},
+  trigger = "schedule",
+  force = {},
+  onDone = null,
+} = {}) {
+  if (catalogJob) return catalogJob.promise;
+  const job = { kind: force.analyze ? "analyze" : force.scan ? "scan" : "check", trigger, startedAt: new Date().toISOString(), promise: null };
+  catalogJob = job;
+  job.promise = (async () => {
+    const out = await catalogWork({ policyPath, statePath, logPath, catalogOverrides, trigger, force, job }).catch(async (err) => {
+      const message = String(err?.message ?? err);
+      await appendLog(`CATALOG background error: ${message}`, logPath).catch(() => {});
+      return { scan: null, analysis: null, policyChanged: false, error: message };
+    });
+    if (catalogJob === job) catalogJob = null;
+    if (onDone) await Promise.resolve(onDone(out)).catch(() => {});
+    return out;
+  })();
+  return job.promise;
+}
+
+async function catalogWork({ policyPath, statePath, logPath, catalogOverrides, trigger, force, job }) {
+  const deps = catalogDeps(logPath, catalogOverrides);
+  const out = { scan: null, analysis: null, policyChanged: false, error: null, skipped: false };
+  let policy = await loadPolicy(policyPath);
+  let state = await loadState(statePath);
+  if (!isCatalogPolicy(policy)) return { ...out, skipped: true };
+  let due = catalogWorkDue({ policy, catalog: state.catalog });
+  const wantScan = force.scan || (!force.analyze && due.scan);
+  if (!wantScan && !force.analyze && !due.analyze) return { ...out, skipped: true };
+
+  let hasNewModels = false;
+  if (wantScan) {
+    job.kind = "scan";
+    const found = await deps.discover({ baseUrl: policy.paperclipBaseUrl, companyId: policy.companyId, commands: policy.commands });
+    // Save under the lock against the files as they are now.
+    out.scan = await withRouterLock(async () => {
+      policy = await loadPolicy(policyPath);
+      state = await loadState(statePath);
+      let catalog = normalizeCatalogState(state.catalog);
+      if (!Object.keys(found.available ?? {}).length) {
+        if (found.errors?.length) {
+          catalog = { ...catalog, lastError: `discovery: ${found.errors.join("; ")}` };
+          await saveState({ ...state, catalog }, statePath);
+        }
+        return { newModels: [], goneModels: [], providerOnly: found.providerOnly ?? [], baseline: false, errors: found.errors ?? [] };
+      }
+      const rec = recordDiscovery(catalog, found, policy.models);
+      catalog = rec.catalog;
+      if (rec.baseline) await deps.log(`CATALOG model lists recorded from Paperclip and the providers (${found.providerOnly?.length ?? 0} not yet in Paperclip)`);
+      if (rec.fresh.length) await deps.log(`CATALOG new models offered: ${rec.fresh.map((m) => `${m.provider}:${m.id}`).join(", ")}`);
+      if (rec.gone.length) await deps.log(`CATALOG models no longer offered: ${rec.gone.map((m) => `${m.provider}:${m.id}`).join(", ")}`);
+      state = { ...state, catalog };
+      await saveState(state, statePath);
+      return { newModels: rec.fresh, goneModels: rec.gone, providerOnly: found.providerOnly ?? [], baseline: rec.baseline };
+    });
+    hasNewModels = out.scan.newModels.length > 0;
+    due = catalogWorkDue({ policy, catalog: state.catalog, hasNewModels });
+  }
+
+  const wantAnalysis = force.analyze ? !normalizeCatalogState(state.catalog).rollout : due.analyze;
+  if (!wantAnalysis) return out;
+
+  job.kind = "analyze";
+  const catalog = normalizeCatalogState(state.catalog);
+  const [agents, runs] = await Promise.all([
+    fetchAgents(policy.paperclipBaseUrl, policy.companyId),
+    fetchRecentRuns(policy.paperclipBaseUrl, policy.companyId, 100),
+  ]);
+  const agentsById = new Map(agents.map((a) => [a.id, a]));
+  const analysisTrigger = force.analyze ? "manual" : catalogSettings(policy).advisor.trigger;
+  const startedMs = Date.now();
+  const slow = await runAnalysis({ policy, catalog, agentsById, runs, quotas: state.quotas, deps, nowMs: startedMs });
+
+  out.analysis = await withRouterLock(async () => {
+    let fresh = await loadPolicy(policyPath);
+    const freshState = await loadState(statePath);
+    let nextCatalog = normalizeCatalogState(freshState.catalog);
+    const res = recordAnalysis({ policy: fresh, catalog: nextCatalog, ...slow, trigger: analysisTrigger, nowMs: startedMs });
+    nextCatalog = res.catalog;
+    const label = analysisTrigger === "manual" ? "AI analysis (manual)" : "AI analysis";
+    if (res.error) await deps.log(`CATALOG ${label} failed: ${res.error}`);
+    else if (!res.suggestion) await deps.log(`CATALOG ${label}: no changes suggested${res.run?.summary ? ` (${res.run.summary})` : ""}`);
+    else {
+      await deps.log(`CATALOG AI suggestion: ${res.suggestion.summary}${res.suggestion.valid ? "" : ` (blocked: ${res.suggestion.errors.join("; ")})`}`);
+      const settings = catalogSettings(fresh);
+      if (!force.analyze && settings.mode === "auto" && res.suggestion.valid && !res.suggestion.needsApproval && !nextCatalog.rollout) {
+        const applied = await applySuggestion({ policy: fresh, policyPath, catalog: nextCatalog, suggestion: res.suggestion, by: "auto", save: deps.save });
+        fresh = applied.policy;
+        nextCatalog = applied.catalog;
+        out.policyChanged = true;
+        await deps.log(`CATALOG auto mode applied: ${res.suggestion.summary}`);
+      }
+    }
+    await saveState({ ...freshState, catalog: nextCatalog }, statePath);
+    return { suggestion: res.suggestion, error: res.error, tokens: res.run?.tokens ?? null, run: res.run ?? null };
+  });
+  return out;
 }
 
 async function reconcileUnlocked({
@@ -137,6 +269,7 @@ async function reconcileUnlocked({
   logPath = DEFAULT_LOG_PATH,
   dryRun = false,
   catalogOverrides = {},
+  skipSlowCatalog = false,
 } = {}) {
   let rawPolicy = await loadPolicy(policyPath);
   const prevState = await loadState(statePath);
@@ -158,6 +291,7 @@ async function reconcileUnlocked({
     quotas: prevState.quotas,
     deps: catalogDeps(logPath, catalogOverrides),
     dryRun,
+    skipSlow: skipSlowCatalog,
   });
   rawPolicy = cycle.policy;
   const catalog = cycle.catalog;
@@ -633,152 +767,205 @@ export function buildDashboardSnapshot({
 // Models table: dashboard actions
 // ---------------------------------------------------------------------------
 
+const READ_ONLY_ACTIONS = new Set(["config-read", "config-preview", "estimate"]);
+const BACKGROUND_ACTIONS = new Set(["analyze", "scan"]);
+
 /**
- * Run one dashboard action against the models table under the router lock.
+ * Run one dashboard action against the models table.
  * kind: approve | reject | undo | rollback | promote | settings | accept-agent | analyze | scan | estimate
  *       | config-read | config-preview | config-apply (settings page)
+ * Reads (config-read, config-preview, estimate) never wait for the router lock.
+ * Scans and AI analysis run in the background: the call waits up to waitMs for
+ * the result, then returns { running: true } and the job carries on.
+ * Changes run under the lock; slow smoke tests happen before taking it.
  */
-export function runCatalogAction(kind, params = {}, {
+export async function runCatalogAction(kind, params = {}, {
   policyPath = DEFAULT_POLICY_PATH,
   statePath = DEFAULT_STATE_PATH,
   logPath = DEFAULT_LOG_PATH,
   catalogOverrides = {},
+  waitMs = 20_000,
+  onBackgroundDone = null,
 } = {}) {
-  return withRouterLock(async () => {
-    const policy = await loadPolicy(policyPath);
-    if (!isCatalogPolicy(policy)) {
-      throw new Error("policy.json has no models table yet; run `node src/cli.js migrate-policy --write` first");
-    }
-    const state = await loadState(statePath);
-    let catalog = normalizeCatalogState(state.catalog);
-    const deps = catalogDeps(logPath, catalogOverrides);
-    let result = null;
-    let nextPolicy = policy;
+  if (READ_ONLY_ACTIONS.has(kind)) return catalogActionUnlocked(kind, params, { policyPath, statePath, logPath, catalogOverrides, readOnly: true });
+  if (BACKGROUND_ACTIONS.has(kind)) return backgroundCatalogAction(kind, { policyPath, statePath, logPath, catalogOverrides, waitMs, onBackgroundDone });
+  let presmoke = null;
+  if (kind === "config-apply") presmoke = await smokeBeforeApply(params, { policyPath, statePath, logPath, catalogOverrides });
+  return withRouterLock(() => catalogActionUnlocked(kind, params, { policyPath, statePath, logPath, catalogOverrides, presmoke }));
+}
 
-    const liveContext = async () => {
-      const [agents, runs] = await Promise.all([
-        fetchAgents(policy.paperclipBaseUrl, policy.companyId),
-        fetchRecentRuns(policy.paperclipBaseUrl, policy.companyId, 100),
-      ]);
-      return { agents, runs, agentsById: new Map(agents.map((a) => [a.id, a])) };
-    };
-
-    switch (kind) {
-      case "approve": {
-        const res = await approveSuggestion({ policy, policyPath, catalog, id: params.id, save: deps.save });
-        nextPolicy = res.policy;
-        catalog = res.catalog;
-        await deps.log(`CATALOG approved: ${catalog.audit.at(-1)?.summary ?? params.id}`);
-        break;
-      }
-      case "reject":
-        catalog = rejectSuggestion({ catalog, id: params.id });
-        break;
-      case "undo": {
-        const res = await undoLastChange({ policy, policyPath, catalog, save: deps.save });
-        nextPolicy = res.policy;
-        catalog = res.catalog;
-        await deps.log(`CATALOG ${catalog.audit.at(-1)?.summary}`);
-        break;
-      }
-      case "rollback": {
-        const res = await rollbackNow({ policy, policyPath, catalog, save: deps.save });
-        nextPolicy = res.policy;
-        catalog = res.catalog;
-        await deps.log(`CATALOG ${catalog.audit.at(-1)?.summary}`);
-        break;
-      }
-      case "promote": {
-        if (!catalog.rollout) throw new Error("No rollout in progress");
-        const { agentsById, runs } = await liveContext();
-        const step = advanceRollout({ rollout: catalog.rollout, agentsById, runs, settings: catalogSettings(policy), promote: true });
-        catalog = { ...catalog, rollout: step.outcome === "complete" ? null : step.rollout };
-        break;
-      }
-      case "settings":
-        nextPolicy = await updateSettings({ policy, policyPath, patch: params, save: deps.save, available: catalog.available });
-        await deps.log(`CATALOG settings changed: ${JSON.stringify(params)}`);
-        break;
-      case "set-priority": {
-        if (!PRIORITY_TIERS.includes(params.priority)) throw new Error(`priority must be one of ${PRIORITY_TIERS.join(", ")}`);
-        const idx = policy.agents.findIndex((a) => a.id === params.agentId);
-        if (idx < 0) throw new Error("Agent not in policy");
-        const agents = [...policy.agents];
-        const entry = { ...agents[idx] };
-        if (params.priority === "standard") delete entry.priority;
-        else entry.priority = params.priority;
-        agents[idx] = entry;
-        nextPolicy = { ...policy, agents };
-        await deps.save(nextPolicy, policyPath);
-        await deps.log(`PRIORITY ${entry.name} set to ${params.priority}`);
-        break;
-      }
-      case "accept-agent":
-        nextPolicy = await acceptEnrolled({ policy, policyPath, agentId: params.agentId, roleGroup: params.roleGroup ?? null, save: deps.save });
-        break;
-      case "scan": {
-        const found = await deps.discover({ baseUrl: policy.paperclipBaseUrl, companyId: policy.companyId, commands: policy.commands });
-        const rec = recordDiscovery(catalog, found, policy.models);
-        catalog = rec.catalog;
-        result = { newModels: rec.fresh, goneModels: rec.gone, providerOnly: found.providerOnly ?? [], baseline: rec.baseline };
-        break;
-      }
-      case "estimate": {
-        const { agentsById, runs } = await liveContext();
-        const prompt = buildAdvisorPrompt({
-          policy,
-          available: catalog.available,
-          newModels: catalog.newModels,
-          stats: modelRunStats(runs, agentsById),
-          quotas: state.quotas,
-        });
-        const adv = catalogSettings(policy).advisor;
-        result = {
-          estimatedTokens: estimateAdvisorTokens(prompt, catalog.advisorRuns.filter((r) => (r.model ?? adv.model) === adv.model)),
-          model: adv.model,
-          provider: adv.provider ?? "codex",
-        };
-        break;
-      }
-      case "analyze": {
-        if (catalog.rollout) throw new Error("A change is still rolling out; wait for it to finish before a new analysis");
-        const { agentsById, runs } = await liveContext();
-        const res = await analyzeOnce({ policy, catalog, agentsById, runs, quotas: state.quotas, trigger: "manual", deps });
-        catalog = res.catalog;
-        if (res.error) await deps.log(`CATALOG AI analysis failed: ${res.error}`);
-        else await deps.log(`CATALOG AI analysis (manual): ${res.suggestion ? res.suggestion.summary : `no changes suggested${res.run?.summary ? ` (${res.run.summary})` : ""}`}`);
-        result = { suggestion: res.suggestion, error: res.error, tokens: res.run?.tokens ?? null, run: res.run ?? null };
-        break;
-      }
-      case "config-read":
-        result = readConfig({ policy, catalog });
-        break;
-      case "config-preview":
-        result = previewConfig({ policy, catalog, view: params.view, baseVersion: params.baseVersion ?? null });
-        break;
-      case "config-apply": {
-        const res = await applyConfigEdit({
-          policy,
-          policyPath,
-          catalog,
-          view: params.view,
-          baseVersion: params.baseVersion ?? null,
-          confirmWarnings: params.confirmWarnings === true,
-          careful: params.careful === true,
-          deps,
-        });
-        nextPolicy = res.policy;
-        catalog = res.catalog;
-        result = { ...res.result, config: readConfig({ policy: nextPolicy, catalog }) };
-        break;
-      }
-      default:
-        throw new Error(`Unknown catalog action "${kind}"`);
-    }
-
-    await saveState({ ...state, catalog }, statePath);
-    return { result, policy: nextPolicy, catalog };
+async function backgroundCatalogAction(kind, { policyPath, statePath, logPath, catalogOverrides, waitMs, onBackgroundDone }) {
+  const [policy, state] = await Promise.all([loadPolicy(policyPath), loadState(statePath)]);
+  if (!isCatalogPolicy(policy)) {
+    throw new Error("policy.json has no models table yet; run `node src/cli.js migrate-policy --write` first");
+  }
+  const running = catalogWorkStatus();
+  if (running) {
+    const what = running.kind === "analyze" ? "An AI analysis" : "A model scan";
+    return { result: { running: true, alreadyRunning: true, kind: running.kind, message: `${what} is already running; the result shows when it finishes` }, policy, catalog: normalizeCatalogState(state.catalog) };
+  }
+  if (kind === "analyze" && normalizeCatalogState(state.catalog).rollout) {
+    throw new Error("A change is still rolling out; wait for it to finish before a new analysis");
+  }
+  const work = startCatalogWork({ policyPath, statePath, logPath, catalogOverrides, trigger: "manual", force: { [kind]: true }, onDone: onBackgroundDone });
+  let timer;
+  const timeout = new Promise((resolve) => {
+    timer = setTimeout(() => resolve(null), waitMs);
+    timer.unref?.();
   });
+  const done = await Promise.race([work, timeout]);
+  clearTimeout(timer);
+  const after = await loadState(statePath);
+  const catalog = normalizeCatalogState(after.catalog);
+  if (!done) return { result: { running: true, kind }, policy, catalog };
+  if (done.error) throw new Error(done.error);
+  return { result: kind === "scan" ? done.scan : done.analysis, policy: await loadPolicy(policyPath), catalog };
+}
+
+/** Smoke-test the models a settings-page draft would make active, before taking the lock. */
+async function smokeBeforeApply(params, { policyPath, statePath, logPath, catalogOverrides }) {
+  const [policy, state] = await Promise.all([loadPolicy(policyPath), loadState(statePath)]);
+  if (!isCatalogPolicy(policy)) return null;
+  const catalog = normalizeCatalogState(state.catalog);
+  let preview;
+  try {
+    preview = previewConfig({ policy, catalog, view: params.view, baseVersion: params.baseVersion ?? null });
+  } catch {
+    return null;
+  }
+  if (preview.errors.length || !preview.needsSmoke.length) return null;
+  const deps = catalogDeps(logPath, catalogOverrides);
+  const timeoutSec = catalogSettings(policy).smokeTest.timeoutSec;
+  const results = {};
+  for (const key of preview.needsSmoke) {
+    const at = key.indexOf(":");
+    const provider = key.slice(0, at);
+    const model = key.slice(at + 1);
+    results[key] = await deps.smoke({ provider, model, commands: policy.commands, timeoutSec });
+    if (!results[key]?.ok) break;
+  }
+  return results;
+}
+
+async function catalogActionUnlocked(kind, params, { policyPath, statePath, logPath, catalogOverrides, readOnly = false, presmoke = null }) {
+  const policy = await loadPolicy(policyPath);
+  if (!isCatalogPolicy(policy)) {
+    throw new Error("policy.json has no models table yet; run `node src/cli.js migrate-policy --write` first");
+  }
+  const state = await loadState(statePath);
+  let catalog = normalizeCatalogState(state.catalog);
+  const deps = catalogDeps(logPath, catalogOverrides);
+  let result = null;
+  let nextPolicy = policy;
+
+  const liveContext = async () => {
+    const [agents, runs] = await Promise.all([
+      fetchAgents(policy.paperclipBaseUrl, policy.companyId),
+      fetchRecentRuns(policy.paperclipBaseUrl, policy.companyId, 100),
+    ]);
+    return { agents, runs, agentsById: new Map(agents.map((a) => [a.id, a])) };
+  };
+
+  switch (kind) {
+    case "approve": {
+      const res = await approveSuggestion({ policy, policyPath, catalog, id: params.id, save: deps.save });
+      nextPolicy = res.policy;
+      catalog = res.catalog;
+      await deps.log(`CATALOG approved: ${catalog.audit.at(-1)?.summary ?? params.id}`);
+      break;
+    }
+    case "reject":
+      catalog = rejectSuggestion({ catalog, id: params.id });
+      break;
+    case "undo": {
+      const res = await undoLastChange({ policy, policyPath, catalog, save: deps.save });
+      nextPolicy = res.policy;
+      catalog = res.catalog;
+      await deps.log(`CATALOG ${catalog.audit.at(-1)?.summary}`);
+      break;
+    }
+    case "rollback": {
+      const res = await rollbackNow({ policy, policyPath, catalog, save: deps.save });
+      nextPolicy = res.policy;
+      catalog = res.catalog;
+      await deps.log(`CATALOG ${catalog.audit.at(-1)?.summary}`);
+      break;
+    }
+    case "promote": {
+      if (!catalog.rollout) throw new Error("No rollout in progress");
+      const { agentsById, runs } = await liveContext();
+      const step = advanceRollout({ rollout: catalog.rollout, agentsById, runs, settings: catalogSettings(policy), promote: true });
+      catalog = { ...catalog, rollout: step.outcome === "complete" ? null : step.rollout };
+      break;
+    }
+    case "settings":
+      nextPolicy = await updateSettings({ policy, policyPath, patch: params, save: deps.save, available: catalog.available });
+      await deps.log(`CATALOG settings changed: ${JSON.stringify(params)}`);
+      break;
+    case "set-priority": {
+      if (!PRIORITY_TIERS.includes(params.priority)) throw new Error(`priority must be one of ${PRIORITY_TIERS.join(", ")}`);
+      const idx = policy.agents.findIndex((a) => a.id === params.agentId);
+      if (idx < 0) throw new Error("Agent not in policy");
+      const agents = [...policy.agents];
+      const entry = { ...agents[idx] };
+      if (params.priority === "standard") delete entry.priority;
+      else entry.priority = params.priority;
+      agents[idx] = entry;
+      nextPolicy = { ...policy, agents };
+      await deps.save(nextPolicy, policyPath);
+      await deps.log(`PRIORITY ${entry.name} set to ${params.priority}`);
+      break;
+    }
+    case "accept-agent":
+      nextPolicy = await acceptEnrolled({ policy, policyPath, agentId: params.agentId, roleGroup: params.roleGroup ?? null, save: deps.save });
+      break;
+    case "estimate": {
+      const { agentsById, runs } = await liveContext();
+      const prompt = buildAdvisorPrompt({
+        policy,
+        available: catalog.available,
+        newModels: catalog.newModels,
+        stats: modelRunStats(runs, agentsById),
+        quotas: state.quotas,
+      });
+      const adv = catalogSettings(policy).advisor;
+      result = {
+        estimatedTokens: estimateAdvisorTokens(prompt, catalog.advisorRuns.filter((r) => (r.model ?? adv.model) === adv.model)),
+        model: adv.model,
+        provider: adv.provider ?? "codex",
+      };
+      break;
+    }
+    case "config-read":
+      result = readConfig({ policy, catalog });
+      break;
+    case "config-preview":
+      result = previewConfig({ policy, catalog, view: params.view, baseVersion: params.baseVersion ?? null });
+      break;
+    case "config-apply": {
+      const res = await applyConfigEdit({
+        policy,
+        policyPath,
+        catalog,
+        view: params.view,
+        baseVersion: params.baseVersion ?? null,
+        confirmWarnings: params.confirmWarnings === true,
+        careful: params.careful === true,
+        deps: presmoke
+          ? { ...deps, smoke: async (args) => presmoke[`${args.provider}:${args.model}`] ?? deps.smoke(args) }
+          : deps,
+      });
+      nextPolicy = res.policy;
+      catalog = res.catalog;
+      result = { ...res.result, config: readConfig({ policy: nextPolicy, catalog }) };
+      break;
+    }
+    default:
+      throw new Error(`Unknown catalog action "${kind}"`);
+  }
+
+  if (!readOnly) await saveState({ ...state, catalog }, statePath);
+  return { result, policy: nextPolicy, catalog };
 }
 
 /** Dashboard view of the models table, suggestions, rollout and history. */

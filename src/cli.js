@@ -49,6 +49,8 @@ async function cmdOnce(dryRun) {
   let result;
   try {
     result = await runReconcileOnce({ dryRun });
+    // A one-off run finishes any scan or AI analysis it started before exiting.
+    if (result.catalogWork) await result.catalogWork;
   } finally {
     if (!dryRun) await releaseRouterLock();
   }
