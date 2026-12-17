@@ -18,6 +18,8 @@ import {
   advanceRollout,
   approveSuggestion,
   buildSuggestion,
+  analyzeOnce,
+  buildAdvisorPrompt,
   diffDiscovery,
   enrollUnmanaged,
   normalizeAdvisorChanges,
@@ -387,4 +389,51 @@ test("dashboard snapshot expands a raw catalog policy and includes the models vi
   assert.equal(snap.catalog.settings.mode, "manual");
   assert.equal(snap.catalog.models.length, policy.models.length);
   assert.equal(snap.catalog.canUndo, false);
+});
+
+test("every AI analysis run is kept with its outcome and summary, including when nothing needs to change", async () => {
+  const policy = catalogPolicy();
+  const catalog = normalizeCatalogState({ sourcesVersion: 2 });
+  const base = { policy, agentsById: new Map(), runs: [], quotas: {}, trigger: "manual", nowMs: NOW };
+  const smoke = async () => ({ ok: true, at: new Date(NOW).toISOString(), detail: "ok" });
+
+  const none = await analyzeOnce({
+    ...base,
+    catalog,
+    deps: { smoke, advisor: async () => ({ ok: true, summary: "  Table is current; no new models beat rank 1.  ", changes: [], tokens: 900 }) },
+  });
+  assert.equal(none.suggestion, null);
+  const r1 = none.catalog.advisorRuns.at(-1);
+  assert.equal(r1.outcome, "no_changes");
+  assert.equal(r1.summary, "Table is current; no new models beat rank 1.");
+  assert.equal(r1.changeCount, 0);
+  assert.equal(r1.tokens, 900);
+  assert.deepEqual(none.run, r1);
+
+  const failed = await analyzeOnce({ ...base, catalog: none.catalog, deps: { smoke, advisor: async () => ({ ok: false, error: "AI analysis timed out", tokens: null }) } });
+  const r2 = failed.catalog.advisorRuns.at(-1);
+  assert.equal(r2.outcome, "failed");
+  assert.equal(r2.error, "AI analysis timed out");
+  assert.equal(failed.catalog.advisorRuns.length, 2);
+
+  const suggested = await analyzeOnce({
+    ...base,
+    catalog: failed.catalog,
+    deps: { smoke, advisor: async () => ({ ok: true, summary: "Add gpt-6.4-astra", changes: [{ op: "add", provider: "codex", model: "gpt-6.4-astra", rank: 1, reason: "newer" }], tokens: 5 }) },
+  });
+  const r3 = suggested.catalog.advisorRuns.at(-1);
+  assert.equal(r3.outcome, "suggested");
+  assert.equal(r3.changeCount, 1);
+  assert.equal(r3.suggestionId, suggested.suggestion.id);
+
+  const view = buildDashboardSnapshot({ policy, quotas: {}, agentsById: new Map(), savedState: { catalog: suggested.catalog } }).catalog;
+  assert.deepEqual(view.advisor.runs.map((r) => r.outcome), ["suggested", "failed", "no_changes"], "newest first");
+  assert.equal(view.advisor.runs[0].suggestionStatus, "pending");
+  assert.equal(view.advisor.runs[2].summary, "Table is current; no new models beat rank 1.");
+});
+
+test("the AI is asked to explain itself even when it suggests nothing", () => {
+  const prompt = buildAdvisorPrompt({ policy: catalogPolicy(), available: {}, newModels: [], stats: {}, quotas: {} });
+  assert.match(prompt, /Always write the summary/);
+  assert.match(prompt, /even when changes is empty/);
 });

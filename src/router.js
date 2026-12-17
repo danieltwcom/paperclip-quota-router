@@ -744,8 +744,8 @@ export function runCatalogAction(kind, params = {}, {
         const res = await analyzeOnce({ policy, catalog, agentsById, runs, quotas: state.quotas, trigger: "manual", deps });
         catalog = res.catalog;
         if (res.error) await deps.log(`CATALOG AI analysis failed: ${res.error}`);
-        else await deps.log(`CATALOG AI analysis (manual): ${res.suggestion ? res.suggestion.summary : "no changes suggested"}`);
-        result = { suggestion: res.suggestion, error: res.error, tokens: catalog.advisorRuns.at(-1)?.tokens ?? null };
+        else await deps.log(`CATALOG AI analysis (manual): ${res.suggestion ? res.suggestion.summary : `no changes suggested${res.run?.summary ? ` (${res.run.summary})` : ""}`}`);
+        result = { suggestion: res.suggestion, error: res.error, tokens: res.run?.tokens ?? null, run: res.run ?? null };
         break;
       }
       default:
@@ -820,7 +820,12 @@ export function buildCatalogView(policy, catalogState, agentsById = new Map()) {
     canUndo: catalog.audit.some((e) => e.kind === "apply" && !e.undoneAt),
     advisor: {
       lastRunAt: catalog.lastAdvisorAt,
-      runs: [...catalog.advisorRuns].reverse().slice(0, 5),
+      // Newest first; each run carries its outcome and the AI's summary, plus
+      // what later happened to the suggestion it made (pending, applied, ...).
+      runs: [...catalog.advisorRuns]
+        .reverse()
+        .slice(0, 5)
+        .map((r) => ({ ...r, suggestionStatus: r.suggestionId ? (catalog.suggestions.find((x) => x.id === r.suggestionId)?.status ?? null) : null })),
       totalTokens: runsTotal,
       runCount: catalog.advisorRuns.length,
     },

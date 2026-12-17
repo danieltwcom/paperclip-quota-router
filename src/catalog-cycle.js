@@ -390,6 +390,7 @@ export function buildAdvisorPrompt({ policy, available, newModels, stats, quotas
     "- Never touch models of other families than the provider (e.g. no claude-* under gemini).",
     "- Ignore low/medium effort variants unless the table already uses that family at that effort.",
     "- Return an empty changes list if nothing should change.",
+    "Always write the summary (2-4 plain sentences): what you looked at, what you concluded and why, even when changes is empty.",
     "For unused fields use: provider \"\", model \"\", rank 0, group \"\", providers [].",
     "",
     `Current table: ${JSON.stringify(table)}`,
@@ -819,18 +820,29 @@ export async function analyzeOnce({ policy, catalog, agentsById, runs, quotas, t
   const stats = modelRunStats(runs, agentsById);
   const prompt = buildAdvisorPrompt({ policy, available: catalog.available, newModels: catalog.newModels, stats, quotas });
   const result = await deps.advisor({ prompt, settings, commands: policy.commands, nowMs });
+  // Every run is kept with its outcome and the AI's own summary, so the
+  // dashboard can show what it concluded even when nothing needs to change.
+  const run = {
+    at: iso(nowMs),
+    trigger,
+    provider: settings.advisor.provider ?? "codex",
+    model: settings.advisor.model,
+    ok: result.ok,
+    tokens: result.tokens ?? null,
+    error: result.ok ? null : result.error,
+    outcome: result.ok ? "no_changes" : "failed",
+    summary: result.ok ? String(result.summary ?? "").trim() : "",
+    changeCount: result.ok ? result.changes.length : 0,
+    suggestionId: null,
+  };
   let next = {
     ...catalog,
     lastAdvisorAt: iso(nowMs),
     advisedKeys: [...new Set([...(catalog.advisedKeys ?? []), ...(catalog.newModels ?? []).map((m) => `${m.provider}:${m.id}`)])],
-    advisorRuns: pushCapped(
-      catalog.advisorRuns,
-      { at: iso(nowMs), trigger, provider: settings.advisor.provider ?? "codex", model: settings.advisor.model, ok: result.ok, tokens: result.tokens ?? null, error: result.ok ? null : result.error },
-      MAX_ADVISOR_RUNS,
-    ),
   };
-  if (!result.ok) return { catalog: { ...next, lastError: result.error }, suggestion: null, error: result.error };
-  if (result.changes.length === 0) return { catalog: { ...next, lastError: null }, suggestion: null, error: null };
+  const withRun = (c) => ({ ...c, advisorRuns: pushCapped(catalog.advisorRuns, run, MAX_ADVISOR_RUNS) });
+  if (!result.ok) return { catalog: withRun({ ...next, lastError: result.error }), suggestion: null, error: result.error, run };
+  if (result.changes.length === 0) return { catalog: withRun({ ...next, lastError: null }), suggestion: null, error: null, run };
 
   const smoke = { ...next.smoke };
   for (const m of modelsNeedingSmoke(policy.models, result.changes)) {
@@ -839,8 +851,11 @@ export async function analyzeOnce({ policy, catalog, agentsById, runs, quotas, t
   }
   next = { ...next, smoke };
   const suggestion = buildSuggestion({ policy, changes: result.changes, source: `ai:${trigger}`, summary: result.summary, catalog: next, nowMs });
-  next = { ...next, lastError: null, suggestions: pushCapped(next.suggestions, suggestion, MAX_SUGGESTIONS) };
-  return { catalog: next, suggestion, error: null };
+  run.outcome = suggestion.valid ? "suggested" : "blocked";
+  run.suggestionId = suggestion.id;
+  if (!suggestion.valid) run.error = suggestion.errors.join("; ") || null;
+  next = withRun({ ...next, lastError: null, suggestions: pushCapped(next.suggestions, suggestion, MAX_SUGGESTIONS) });
+  return { catalog: next, suggestion, error: null, run };
 }
 
 /**
@@ -946,7 +961,7 @@ export async function runCatalogCycle({ policy, policyPath, catalog: catalogIn, 
       const res = await analyzeOnce({ policy, catalog, agentsById, runs, quotas, trigger: settings.advisor.trigger, deps, nowMs });
       catalog = res.catalog;
       if (res.error) await log(`AI analysis failed: ${res.error}`);
-      else if (!res.suggestion) await log("AI analysis: no changes suggested");
+      else if (!res.suggestion) await log(`AI analysis: no changes suggested${res.run?.summary ? ` (${res.run.summary})` : ""}`);
       else {
         await log(`AI suggestion: ${res.suggestion.summary}${res.suggestion.valid ? "" : ` (blocked: ${res.suggestion.errors.join("; ")})`}`);
         if (settings.mode === "auto" && res.suggestion.valid && !res.suggestion.needsApproval) {
