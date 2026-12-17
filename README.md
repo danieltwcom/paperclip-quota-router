@@ -206,6 +206,19 @@ Each agent is **critical**, **standard** (default) or **flexible**. Set it per a
 
 Override the numbers with `"priorities": { "flexible": { "hardPct": 85, "softPct": 75, "restorePct": 65 } }`. With no tiers set, routing is unchanged.
 
+## Switching rules and "Why this model?"
+
+Every agent line on the dashboard says, in plain words, why the agent is on its model. For example: "Claude Fable is 97% used (full at 93%), so it uses gpt-6.3-astra: same quality rank, different subscription. It goes back to claude-fable-5-2 when Claude Fable drops to 70% or less." Router log lines and the switch history use the same sentences. **Why this model?** under each agent lists its whole chain with live usage and forecasts, and marks each step as using, moving here, full, can't read, skipped early, waiting to return, usable, or next if needed.
+
+The settings page has a **How switching works** section. It lists the rules with your own limits filled in, and it lets you choose between two rule sets with `"switching": { "mode": "classic" | "simple" }`:
+
+| | Classic (default) | Simpler |
+|---|---|---|
+| Leaving a model early (same rank only) | at the soft limit when the group has `softShiftPeak`, or on a forecast | decided by the tier alone: critical only when full; standard at the soft limit or on a forecast; flexible at its lower limits. `softShiftPeak` is not used |
+| Which same-rank peer | most usage left per hour before reset (`balance`) | the least used subscription right now, still capped at `balance.maxShare` |
+
+Before you apply any draft, a **dry run** uses the latest usage reading to list every agent that would land somewhere different, with the reason. It appears in the change preview and under How switching works.
+
 ## Load spreading and inbox alerts
 
 **`"balance"`** (default `{ "enabled": true, "maxShare": 0.6 }`): when an agent has to fail over within a quality rank, the router picks the peer whose subscription has the most usage left per hour before its reset ("use it or lose it"), discounted by how many agents already use that provider, and avoids providers already carrying `maxShare` of the managed agents. Agents already on a usable peer stay put (a switch resets the session), and returning to the peak model is unchanged. Set `enabled: false` for the fixed provider order.
@@ -269,6 +282,7 @@ paperclip-quota-router/
 │   ├── cli.js                # CLI entrypoint: status, once [--dry-run], daemon
 │   ├── config-edit.js        # Settings page: editable view, checks, chain preview
 │   ├── config-actions.js     # Settings page: read / preview / apply
+│   ├── explain.js            # Plain-language "why this model" for each decision
 │   ├── paperclip.js          # Paperclip REST API client
 │   ├── planner.js            # Quality-first profile selector & clean config builder
 │   ├── probes.js             # Live Gemini, Codex, Claude & reactive quota probes

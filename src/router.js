@@ -3,12 +3,14 @@ import os from "node:os";
 import path from "node:path";
 
 import { fetchAgents, fetchRecentRuns, patchAgent, resetAgentSession } from "./paperclip.js";
-import { agentTier, buildCleanAdapterConfig, profileMatchesAgent, PRIORITY_TIERS, selectProfileForAgent, tierThresholds } from "./planner.js";
+import { agentTier, buildCleanAdapterConfig, profileMatchesAgent, PRIORITY_TIERS, selectProfileForAgent, switchingMode, tierThresholds } from "./planner.js";
+import { explainDecision } from "./explain.js";
 import { signInExpiryWarning } from "./claude-gate.js";
 import { collectQuotaSnapshotWithState } from "./probes.js";
 import { catalogSettings, expandPolicy, isCatalogPolicy } from "./catalog.js";
 import { attachForecasts, forecastSettings, recordUsageSamples, sparkline } from "./forecast.js";
 import { applyConfigEdit, previewConfig, readConfig } from "./config-actions.js";
+import { applyConfig } from "./config-edit.js";
 import {
   acceptEnrolled,
   applySuggestion,
@@ -263,6 +265,107 @@ async function catalogWork({ policyPath, statePath, logPath, catalogOverrides, t
   return out;
 }
 
+/**
+ * Decide every agent's target model from the quotas, without changing anything.
+ * Critical agents are placed first and flexible ones last, so scarce peers go
+ * to critical roles. Returns [{ agentPolicy, currentAgent, decision }] with a
+ * plain-language decision.explain ({ summary, steps }).
+ */
+export function planAgents({ rawPolicy, policy, quotas, agentsById, prevState = {} }) {
+  const mode = switchingMode(rawPolicy);
+  // Load spreading (policy.balance): count agents per adapter; updated as agents switch.
+  const balanceCfg = { enabled: true, maxShare: 0.6, ...(rawPolicy.balance ?? {}) };
+  const loads = new Map();
+  for (const ap of policy.agents) {
+    const a = agentsById.get(ap.id);
+    if (a?.adapterType) loads.set(a.adapterType, (loads.get(a.adapterType) ?? 0) + 1);
+  }
+  const balance = balanceCfg.enabled
+    ? { enabled: true, loads, total: policy.agents.length, maxShare: balanceCfg.maxShare, nowMs: Date.now(), rule: mode === "simple" ? "least_used" : "headroom" }
+    : null;
+
+  const tierRank = { critical: 0, standard: 1, flexible: 2 };
+  const orderedAgents = [...policy.agents].sort(
+    (a, b) => tierRank[agentTier(a, policy.roleGroups)] - tierRank[agentTier(b, policy.roleGroups)],
+  );
+  const out = [];
+  for (const agentPolicy of orderedAgents) {
+    const currentAgent = agentsById.get(agentPolicy.id);
+    if (!currentAgent) {
+      out.push({
+        agentPolicy,
+        currentAgent: null,
+        decision: { agentId: agentPolicy.id, name: agentPolicy.name, missing: true, changed: false, deferred: false, reason: "agent not found in Paperclip" },
+      });
+      continue;
+    }
+    const tier = agentTier(agentPolicy, policy.roleGroups);
+    const thresholds = tierThresholds(policy.thresholds, tier, rawPolicy.priorities, mode);
+    const decision = selectProfileForAgent({
+      agentPolicy,
+      currentAgent,
+      quotas,
+      thresholds,
+      previousState: prevState?.agentProfiles?.[agentPolicy.id] ?? null,
+      commands: policy.commands,
+      cwd: policy.cwd,
+      balance,
+    });
+    decision.explain = explainDecision({ agentPolicy, decision, quotas, thresholds, tier, mode });
+    if (decision.changed && !decision.deferred && currentAgent.adapterType !== decision.targetProfile.adapterType) {
+      loads.set(currentAgent.adapterType, Math.max(0, (loads.get(currentAgent.adapterType) ?? 1) - 1));
+      loads.set(decision.targetProfile.adapterType, (loads.get(decision.targetProfile.adapterType) ?? 0) + 1);
+    }
+    out.push({ agentPolicy, currentAgent, decision });
+  }
+  return out;
+}
+
+/**
+ * Dry run of a settings change: with the same quotas and agents, which agents
+ * would the router place differently under nextPolicy than under policy?
+ * Pure. Returns { checked, moves: [{ id, name, now, before, after, summary }] }.
+ */
+export function compareSwitching({ policy: rawBefore, nextPolicy: rawAfter, quotas, agentsById, prevState = {}, rollout = null }) {
+  const plan = (raw) =>
+    new Map(
+      planAgents({ rawPolicy: raw, policy: expandPolicy(raw, { rollout }), quotas, agentsById, prevState })
+        .filter((x) => x.currentAgent)
+        .map((x) => [x.agentPolicy.id, x]),
+    );
+  const before = plan(rawBefore);
+  const after = plan(rawAfter);
+  const moves = [];
+  for (const [id, a] of after) {
+    const b = before.get(id);
+    const afterModel = a.decision.targetProfile?.model ?? null;
+    const beforeModel = b?.decision.targetProfile?.model ?? null;
+    if (afterModel === beforeModel) continue;
+    moves.push({
+      id,
+      name: a.agentPolicy.name,
+      now: a.currentAgent.adapterConfig?.model ?? null,
+      before: beforeModel,
+      after: afterModel,
+      summary: a.decision.explain?.summary ?? a.decision.reason,
+    });
+  }
+  return { checked: after.size, moves };
+}
+
+/** Settings page dry run: the draft against the saved quotas and live agents. Read-only. */
+async function simulateConfig({ policy, state, view }) {
+  const next = applyConfig(policy, view);
+  const quotas = state.quotas ?? {};
+  if (!Object.keys(quotas).length) return { checked: 0, moves: [], note: "No usage reading saved yet" };
+  const agents = await fetchAgents(policy.paperclipBaseUrl, policy.companyId);
+  const agentsById = new Map(agents.map((a) => [a.id, a]));
+  return {
+    ...compareSwitching({ policy, nextPolicy: next, quotas, agentsById, prevState: state, rollout: state.catalog?.rollout ?? null }),
+    readingAt: state.lastCheckedAt ?? null,
+  };
+}
+
 async function reconcileUnlocked({
   policyPath = DEFAULT_POLICY_PATH,
   statePath = DEFAULT_STATE_PATH,
@@ -343,54 +446,16 @@ async function reconcileUnlocked({
     claudeProbe.signInWarnedAt = new Date().toISOString();
   }
 
-  // Load spreading (policy.balance): count agents per adapter; updated as agents switch.
-  const balanceCfg = { enabled: true, maxShare: 0.6, ...(rawPolicy.balance ?? {}) };
-  const loads = new Map();
-  for (const ap of policy.agents) {
-    const a = agentsById.get(ap.id);
-    if (a?.adapterType) loads.set(a.adapterType, (loads.get(a.adapterType) ?? 0) + 1);
-  }
-  const balance = balanceCfg.enabled
-    ? { enabled: true, loads, total: policy.agents.length, maxShare: balanceCfg.maxShare, nowMs: Date.now() }
-    : null;
-
   const decisions = [];
   const nextAgentProfiles = { ...(prevState.agentProfiles || {}) };
   const nextHistory = Array.isArray(prevState.history) ? [...prevState.history] : [];
 
-  // Critical agents are placed first, flexible ones last, so scarce peers go to critical roles.
-  const tierRank = { critical: 0, standard: 1, flexible: 2 };
-  const orderedAgents = [...policy.agents].sort(
-    (a, b) => tierRank[agentTier(a, policy.roleGroups)] - tierRank[agentTier(b, policy.roleGroups)],
-  );
-  for (const agentPolicy of orderedAgents) {
-    const currentAgent = agentsById.get(agentPolicy.id);
+  for (const { agentPolicy, currentAgent, decision } of planAgents({ rawPolicy, policy, quotas, agentsById, prevState })) {
     if (!currentAgent) {
-      decisions.push({
-        agentId: agentPolicy.id,
-        name: agentPolicy.name,
-        missing: true,
-        changed: false,
-        deferred: false,
-        reason: "agent not found in Paperclip",
-      });
+      decisions.push(decision);
       continue;
     }
-
-    const decision = selectProfileForAgent({
-      agentPolicy,
-      currentAgent,
-      quotas,
-      thresholds: tierThresholds(policy.thresholds, agentTier(agentPolicy, policy.roleGroups), rawPolicy.priorities),
-      previousState: prevState.agentProfiles?.[agentPolicy.id] ?? null,
-      commands: policy.commands,
-      cwd: policy.cwd,
-      balance,
-    });
-    if (decision.changed && !decision.deferred && currentAgent.adapterType !== decision.targetProfile.adapterType) {
-      loads.set(currentAgent.adapterType, Math.max(0, (loads.get(currentAgent.adapterType) ?? 1) - 1));
-      loads.set(decision.targetProfile.adapterType, (loads.get(decision.targetProfile.adapterType) ?? 0) + 1);
-    }
+    const plain = decision.explain?.summary || decision.reason;
 
     if (decision.changed && !decision.deferred && !dryRun) {
       const nextCfg = buildCleanAdapterConfig({
@@ -439,18 +504,18 @@ async function reconcileUnlocked({
         toAdapter: decision.targetProfile.adapterType,
         toModel: decision.targetProfile.model,
         tier: decision.targetProfile.tier,
-        reason: decision.reason,
+        reason: plain,
         sessionReset: decision.adapterChanged,
       });
       await appendLog(
-        `SWITCH ${agentPolicy.name}: ${currentAgent.adapterType}/${currentAgent.adapterConfig?.model} -> ${decision.targetProfile.adapterType}/${decision.targetProfile.model} (${decision.reason})`,
+        `SWITCH ${agentPolicy.name}: ${currentAgent.adapterType}/${currentAgent.adapterConfig?.model} -> ${decision.targetProfile.adapterType}/${decision.targetProfile.model} (${plain})`,
         logPath,
       );
       }
     } else if (decision.deferred && !dryRun && !prevState.agentProfiles?.[agentPolicy.id]?.deferred) {
       // Log a deferral once, not on every check while the agent keeps running.
       await appendLog(
-        `DEFER ${agentPolicy.name} (running): desired ${decision.targetProfile.adapterType}/${decision.targetProfile.model} (${decision.reason})`,
+        `DEFER ${agentPolicy.name} (running): desired ${decision.targetProfile.adapterType}/${decision.targetProfile.model} (${plain})`,
         logPath,
       );
     }
@@ -467,7 +532,7 @@ async function reconcileUnlocked({
         ? currentAgent.adapterConfig?.model
         : decision.targetProfile.model,
       desiredIndex: decision.targetIndex,
-      reason: decision.reason,
+      reason: plain,
       deferred: decision.deferred,
     };
 
@@ -615,6 +680,18 @@ export function buildDashboardSnapshot({
   let idle = 0;
   let missing = 0;
 
+  // "Why this model?": what the router would decide right now, in plain words.
+  let planned = new Map();
+  try {
+    planned = new Map(
+      planAgents({ rawPolicy: inputPolicy, policy, quotas, agentsById, prevState: savedState ?? {} })
+        .filter((x) => x.currentAgent)
+        .map((x) => [x.agentPolicy.id, x.decision]),
+    );
+  } catch {
+    // A policy the planner can't read still gets a snapshot, without explanations.
+  }
+
   const agentRows = (policy?.agents ?? []).map((agentPolicy) => {
     const primaryProfile = agentPolicy.profiles?.[0] ?? null;
     const primaryRank = primaryProfile?.qualityRank ?? 1;
@@ -680,9 +757,19 @@ export function buildDashboardSnapshot({
 
     const effort = cfg.effort || cfg.modelReasoningEffort || null;
     const tier = matchedProfile?.tier ?? (isDowngrade ? "downgrade" : isFailover ? "peer" : "peak");
+    const plan = planned.get(agentPolicy.id) ?? null;
     const reason =
-      savedAgent?.reason ??
+      plan?.explain?.summary ||
+      savedAgent?.reason ||
       (isDowngrade ? "downgrade active" : isFailover ? "peer failover active" : "peak quality active");
+    const why = plan?.explain
+      ? {
+          summary: plan.explain.summary,
+          steps: plan.explain.steps,
+          // The model the router wants, when it differs from the current one.
+          nextModel: plan.changed && plan.targetProfile?.model !== (cfg.model ?? null) ? plan.targetProfile.model : null,
+        }
+      : null;
 
     return {
       id: agentPolicy.id,
@@ -700,6 +787,7 @@ export function buildDashboardSnapshot({
       isDowngrade,
       deferred: isDeferred,
       reason,
+      why,
       missing: false,
       autoAdded: agentPolicy.autoAdded ?? null,
       pinned: agentPolicy.pin ?? null,
@@ -744,6 +832,7 @@ export function buildDashboardSnapshot({
     quotas: quotaRows,
     claudeProbe: claudeProbeStatus(savedState?.claudeProbe),
     balance: { enabled: true, maxShare: 0.6, ...(policy?.balance ?? {}) },
+    switchingMode: switchingMode(inputPolicy),
     alertsEnabled: policy?.alerts?.enabled !== false,
     catalog: buildCatalogView(policy, savedState?.catalog),
     unmanaged,
@@ -767,7 +856,7 @@ export function buildDashboardSnapshot({
 // Models table: dashboard actions
 // ---------------------------------------------------------------------------
 
-const READ_ONLY_ACTIONS = new Set(["config-read", "config-preview", "estimate"]);
+const READ_ONLY_ACTIONS = new Set(["config-read", "config-preview", "config-simulate", "estimate"]);
 const BACKGROUND_ACTIONS = new Set(["analyze", "scan"]);
 
 /**
@@ -938,6 +1027,9 @@ async function catalogActionUnlocked(kind, params, { policyPath, statePath, logP
     }
     case "config-read":
       result = readConfig({ policy, catalog });
+      break;
+    case "config-simulate":
+      result = await simulateConfig({ policy, state, view: params.view });
       break;
     case "config-preview":
       result = previewConfig({ policy, catalog, view: params.view, baseVersion: params.baseVersion ?? null });

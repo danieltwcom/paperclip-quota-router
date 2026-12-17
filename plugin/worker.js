@@ -491,7 +491,7 @@ export function createQuotaRouterPlugin(deps = {}) {
             adapterChanged: Boolean(d.adapterChanged),
             targetAdapter: d.targetProfile?.adapterType ?? null,
             targetModel: d.targetProfile?.model ?? null,
-            reason: d.reason,
+            reason: d.explain?.summary || d.reason,
           }));
         return {
           snapshot,
@@ -526,7 +526,7 @@ export function createQuotaRouterPlugin(deps = {}) {
 
       ctx.actions.register("config", async (params) => {
         const { kind, ...rest } = params ?? {};
-        if (!["read", "preview", "apply"].includes(kind)) throw new Error(`Unknown config action "${kind}"`);
+        if (!["read", "preview", "simulate", "apply"].includes(kind)) throw new Error(`Unknown config action "${kind}"`);
         const out = await api.runCatalogAction(`config-${kind}`, rest, { policyPath: resolvePolicyPath() });
         if (kind === "apply" && out?.result?.saved) {
           cachedInspect = null;
