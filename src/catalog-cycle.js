@@ -812,15 +812,45 @@ function analysisDue({ settings, catalog, hasNewModels, nowMs }) {
   return false;
 }
 
+/** What background catalog work is due now: a model scan and/or an AI analysis. */
+export function catalogWorkDue({ policy, catalog: catalogIn, nowMs = Date.now(), hasNewModels = false }) {
+  const catalog = normalizeCatalogState(catalogIn);
+  if (!isCatalogPolicy(policy)) return { scan: false, analyze: false };
+  const settings = catalogSettings(policy);
+  if (!settings.enabled) return { scan: false, analyze: false };
+  const lastScan = Date.parse(catalog.scannedAt ?? "");
+  return {
+    scan: !Number.isFinite(lastScan) || nowMs - lastScan >= settings.scanIntervalHours * HOUR,
+    analyze: !catalog.rollout && analysisDue({ settings, catalog, hasNewModels, nowMs }),
+  };
+}
+
 /**
- * Run AI analysis once: prompt, smoke-test models it would activate, build a suggestion.
- * Returns { catalog, suggestion|null, error|null }.
+ * The slow half of an AI analysis: ask the AI, then smoke-test any model it
+ * would make active. Touches no files, so it can run without the router lock.
+ * Returns { result, smoke } for recordAnalysis.
  */
-export async function analyzeOnce({ policy, catalog, agentsById, runs, quotas, trigger, deps, nowMs = Date.now() }) {
+export async function runAnalysis({ policy, catalog, agentsById, runs, quotas, deps, nowMs = Date.now() }) {
   const settings = catalogSettings(policy);
   const stats = modelRunStats(runs, agentsById);
   const prompt = buildAdvisorPrompt({ policy, available: catalog.available, newModels: catalog.newModels, stats, quotas });
   const result = await deps.advisor({ prompt, settings, commands: policy.commands, nowMs });
+  const smoke = {};
+  if (result.ok && result.changes.length) {
+    for (const m of modelsNeedingSmoke(policy.models, result.changes)) {
+      if (smokeFresh(catalog.smoke?.[modelKey(m)], settings, nowMs)) continue;
+      smoke[modelKey(m)] = await deps.smoke({ provider: m.provider, model: m.id, commands: policy.commands, timeoutSec: settings.smokeTest.timeoutSec, nowMs });
+    }
+  }
+  return { result, smoke };
+}
+
+/**
+ * The quick half: record an analysis result in the catalog and build its
+ * suggestion against the table as it is now. Pure. Returns { catalog, suggestion|null, error|null, run }.
+ */
+export function recordAnalysis({ policy, catalog, result, smoke: newSmoke = {}, trigger, nowMs = Date.now() }) {
+  const settings = catalogSettings(policy);
   // Every run is kept with its outcome and the AI's own summary, so the
   // dashboard can show what it concluded even when nothing needs to change.
   const run = {
@@ -845,18 +875,22 @@ export async function analyzeOnce({ policy, catalog, agentsById, runs, quotas, t
   if (!result.ok) return { catalog: withRun({ ...next, lastError: result.error }), suggestion: null, error: result.error, run };
   if (result.changes.length === 0) return { catalog: withRun({ ...next, lastError: null }), suggestion: null, error: null, run };
 
-  const smoke = { ...next.smoke };
-  for (const m of modelsNeedingSmoke(policy.models, result.changes)) {
-    if (smokeFresh(smoke[modelKey(m)], settings, nowMs)) continue;
-    smoke[modelKey(m)] = await deps.smoke({ provider: m.provider, model: m.id, commands: policy.commands, timeoutSec: settings.smokeTest.timeoutSec, nowMs });
-  }
-  next = { ...next, smoke };
+  next = { ...next, smoke: { ...(next.smoke ?? {}), ...newSmoke } };
   const suggestion = buildSuggestion({ policy, changes: result.changes, source: `ai:${trigger}`, summary: result.summary, catalog: next, nowMs });
   run.outcome = suggestion.valid ? "suggested" : "blocked";
   run.suggestionId = suggestion.id;
   if (!suggestion.valid) run.error = suggestion.errors.join("; ") || null;
   next = withRun({ ...next, lastError: null, suggestions: pushCapped(next.suggestions, suggestion, MAX_SUGGESTIONS) });
   return { catalog: next, suggestion, error: null, run };
+}
+
+/**
+ * Run AI analysis once: prompt, smoke-test models it would activate, build a suggestion.
+ * Returns { catalog, suggestion|null, error|null }.
+ */
+export async function analyzeOnce({ policy, catalog, agentsById, runs, quotas, trigger, deps, nowMs = Date.now() }) {
+  const { result, smoke } = await runAnalysis({ policy, catalog, agentsById, runs, quotas, deps, nowMs });
+  return recordAnalysis({ policy, catalog, result, smoke, trigger, nowMs });
 }
 
 /**
@@ -890,7 +924,7 @@ export async function applySuggestion({ policy, policyPath, catalog, suggestion,
  * One catalog pass inside a router check. Never throws: errors land in catalog.lastError.
  * deps: { discover, smoke, advisor, log, save }
  */
-export async function runCatalogCycle({ policy, policyPath, catalog: catalogIn, agents, agentsById, runs, quotas, deps, dryRun = false, nowMs = Date.now() }) {
+export async function runCatalogCycle({ policy, policyPath, catalog: catalogIn, agents, agentsById, runs, quotas, deps, dryRun = false, skipSlow = false, nowMs = Date.now() }) {
   let catalog = normalizeCatalogState(catalogIn);
   if (!isCatalogPolicy(policy) || dryRun) return { policy, catalog, events: [] };
   const settings = catalogSettings(policy);
@@ -939,6 +973,10 @@ export async function runCatalogCycle({ policy, policyPath, catalog: catalogIn, 
         catalog.rollout = step.rollout;
       }
     }
+
+    // Discovery and AI analysis are slow (CLIs, up to minutes): the router check
+    // leaves them to a background job (skipSlow) so it never holds the lock for them.
+    if (skipSlow) return { policy, catalog, events };
 
     // Discovery.
     const lastScan = Date.parse(catalog.scannedAt ?? "");

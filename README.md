@@ -184,6 +184,8 @@ The dashboard widget's **Models** tab shows the table, role groups, pending sugg
 
 The AI analysis (Models tab → **Run AI analysis now**, or the schedule) runs on the model in `catalog.advisor` (default Codex `gpt-6-luna`). Pick another from the **AI model** dropdown next to the button; it lists the Codex, Claude and Gemini (Antigravity) models found on this PC and saves `catalog.advisor.provider` and `catalog.advisor.model` to `policy.json`. Every provider returns schema-checked JSON (Codex `--output-schema`, Claude Code and Antigravity `--output-format json --json-schema`). The analysis uses the chosen model's subscription quota; token counts are recorded per run.
 
+Scans and AI analyses run in the background. The 3-minute check never waits for them, and the dashboard and settings page stay responsive while one runs. The button returns at once, and the result appears under **Latest AI analysis** when the run finishes. Only the final save waits its turn behind the check. Refresh reuses a provider reading that is less than a minute old.
+
 The analysis answers from the data in its prompt, with no tools: Claude Code runs with `--tools ""`, and Antigravity runs as a no-tools custom agent (`--agent quota-router-advisor`, written into the run's temporary folder), because Antigravity's default agent otherwise web-searches every model name and overruns the time limit. Gemini's Orchestrator models think for about 4 minutes per run (~37k tokens); Gemini 4 Neon (High) takes under a minute (~11k tokens).
 
 ## Usage forecasting

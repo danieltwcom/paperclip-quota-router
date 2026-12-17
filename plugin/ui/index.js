@@ -622,7 +622,7 @@ function AnalysisResultPanel({ advisor, now, busy }) {
       },
       "Latest AI analysis",
     ),
-    busy === "analyze" && h(Muted, { style: { color: TONES.info.fg } }, "Running a new analysis now…"),
+    busy === "analyze" && h(Muted, { style: { color: TONES.info.fg } }, "Running a new analysis in the background. This can take a few minutes; the result shows here when it finishes."),
     !latest
       ? h(Muted, null, "No AI analysis has run yet. Press Run AI analysis now, and the result shows here even when nothing needs to change.")
       : h(
@@ -654,7 +654,7 @@ function AnalysisResultPanel({ advisor, now, busy }) {
   );
 }
 
-function ModelsPanel({ catalog, now, busy, act }) {
+function ModelsPanel({ catalog, now, busy, act, background = null }) {
   const [hours, setHours] = useState(null);
   const [estimate, setEstimate] = useState(null);
 
@@ -744,15 +744,15 @@ function ModelsPanel({ catalog, now, busy, act }) {
           Button,
           {
             variant: "primary",
-            disabled: busy || !s.enabled || Boolean(catalog.rollout),
-            title: catalog.rollout ? "Wait for the current rollout to finish" : undefined,
+            disabled: busy || Boolean(background) || !s.enabled || Boolean(catalog.rollout),
+            title: catalog.rollout ? "Wait for the current rollout to finish" : background ? "Already running in the background" : undefined,
             onClick: () => act("analyze", {}),
           },
-          busy === "analyze" ? "Analyzing…" : "Run AI analysis now",
+          busy === "analyze" || background === "analyze" ? "Analyzing…" : "Run AI analysis now",
         ),
         h(AdvisorModelPicker, { s, busy, act }),
         h(Button, { disabled: busy, onClick: async () => setEstimate(await act("estimate", {}, { quiet: true })) }, "Estimate tokens"),
-        h(Button, { disabled: busy || !s.enabled, onClick: () => act("scan", {}) }, busy === "scan" ? "Scanning…" : "Scan models now"),
+        h(Button, { disabled: busy || Boolean(background) || !s.enabled, onClick: () => act("scan", {}) }, busy === "scan" || background === "scan" ? "Scanning…" : "Scan models now"),
       ),
       h(
         Muted,
@@ -770,7 +770,7 @@ function ModelsPanel({ catalog, now, busy, act }) {
     ),
 
     // Result of the latest AI analysis, shown after every run.
-    h(AnalysisResultPanel, { advisor: catalog.advisor, now, busy }),
+    h(AnalysisResultPanel, { advisor: catalog.advisor, now, busy: background === "analyze" ? "analyze" : busy }),
 
     // Rollout
     catalog.rollout &&
@@ -996,10 +996,15 @@ export function QuotaRouterDashboardWidget({ context }) {
     setActionSnapshot(null);
   }, [fetchedSnapshot]);
 
+  const snapshot = actionSnapshot ?? fetchedSnapshot;
+  // A scan or AI analysis running in the background: look again every few seconds
+  // so its result shows as soon as it lands.
+  const backgroundKind = snapshot?.catalogWork?.kind ?? null;
+
   useEffect(() => {
-    const id = setInterval(() => refresh(), 60_000);
+    const id = setInterval(() => refresh(), backgroundKind ? 5_000 : 60_000);
     return () => clearInterval(id);
-  }, [refresh]);
+  }, [refresh, backgroundKind]);
 
   // Keep "x ago" / "in x" labels current between data refreshes.
   useEffect(() => {
@@ -1007,7 +1012,6 @@ export function QuotaRouterDashboardWidget({ context }) {
     return () => clearInterval(id);
   }, []);
 
-  const snapshot = actionSnapshot ?? fetchedSnapshot;
 
   const notify = useCallback(
     (title, body, tone = "info") => {
@@ -1081,8 +1085,12 @@ export function QuotaRouterDashboardWidget({ context }) {
         setNow(Date.now());
         if (!quiet) {
           const r = res?.result;
-          const body =
-            kind === "analyze"
+          const body = r?.running
+            ? r.message ??
+              (kind === "analyze"
+                ? "Running in the background. The result shows under Latest AI analysis when it finishes."
+                : "Scanning in the background. New models show here when it finishes.")
+            : kind === "analyze"
               ? r?.error
                 ? r.error
                 : r?.suggestion
@@ -1091,7 +1099,7 @@ export function QuotaRouterDashboardWidget({ context }) {
               : kind === "scan"
                 ? `${r?.newModels?.length ?? 0} new, ${r?.goneModels?.length ?? 0} gone`
                 : "Done";
-          notify(`Models: ${kind}`, body, r?.error ? "error" : "success");
+          notify(`Models: ${kind}`, body, r?.error ? "error" : r?.running ? "info" : "success");
         }
         return res?.result ?? null;
       } catch (err) {
@@ -1381,7 +1389,7 @@ export function QuotaRouterDashboardWidget({ context }) {
         ),
       ),
 
-    activeTab === "models" && h(ModelsPanel, { catalog: snapshot?.catalog ?? null, now, busy: busyAction, act: actCatalog }),
+    activeTab === "models" && h(ModelsPanel, { catalog: snapshot?.catalog ?? null, now, busy: busyAction, act: actCatalog, background: backgroundKind }),
 
     activeTab === "history" &&
       h(

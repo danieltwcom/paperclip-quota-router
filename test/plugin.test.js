@@ -274,3 +274,79 @@ test("plugin snapshot carries the company's URL prefix for the Configure link (l
     await plugin.definition.onShutdown();
   }
 });
+
+test("Refresh reuses a reading under a minute old instead of re-reading the providers", async () => {
+  let probes = 0;
+  let checkedAt = new Date().toISOString();
+  const plugin = createQuotaRouterPlugin({
+    defaultPolicyPath: "/mock/policy.json",
+    acquireLock: async () => ({ ok: true }),
+    releaseLock: async () => {},
+    codeChanged: () => false,
+    startupDelays: [60_000],
+    loadPolicy: async () => examplePolicy,
+    loadState: async () => ({ lastCheckedAt: checkedAt, quotas: { codex: { ok: true, worstUsedPct: 1 } }, history: [] }),
+    fetchAgents: async () => [],
+    inspectStatus: async () => {
+      probes += 1;
+      return { policy: examplePolicy, quotas: {}, agentsById: new Map(), savedState: { lastCheckedAt: checkedAt } };
+    },
+    runReconcileOnce: async () => ({ policy: examplePolicy, quotas: {}, decisions: [] }),
+    fetchCompany: async () => null,
+    catalogWorkStatus: () => ({ kind: "analyze", trigger: "manual", startedAt: checkedAt }),
+    appendLog: async () => {},
+  });
+  const harness = createTestHarness({ manifest });
+  await plugin.definition.setup(harness.ctx);
+  try {
+    const recent = await harness.performAction("refresh", {});
+    assert.equal(probes, 0);
+    assert.equal(recent.ok, true);
+    assert.equal(recent.catalogWork.kind, "analyze");
+
+    // Later: the last reading is five minutes old.
+    checkedAt = new Date(Date.now() - 5 * 60_000).toISOString();
+    await plugin.definition.onConfigChanged({}); // forget the in-memory reading
+    await harness.performAction("refresh", {});
+    assert.equal(probes, 1);
+  } finally {
+    await plugin.definition.onShutdown();
+  }
+});
+
+test("while a check is running, the widget shows the saved reading instead of probing again", async () => {
+  let probes = 0;
+  let finishCheck;
+  const plugin = createQuotaRouterPlugin({
+    defaultPolicyPath: "/mock/policy.json",
+    acquireLock: async () => ({ ok: true }),
+    releaseLock: async () => {},
+    codeChanged: () => false,
+    startupDelays: [60_000],
+    loadPolicy: async () => examplePolicy,
+    // Saved 10 minutes ago: normally too old to show without a fresh probe.
+    loadState: async () => ({ lastCheckedAt: new Date(Date.now() - 600_000).toISOString(), quotas: { codex: { ok: true, worstUsedPct: 1 } }, history: [] }),
+    fetchAgents: async () => [],
+    inspectStatus: async () => {
+      probes += 1;
+      return { policy: examplePolicy, quotas: {}, agentsById: new Map(), savedState: {} };
+    },
+    runReconcileOnce: () => new Promise((r) => (finishCheck = () => r({ policy: examplePolicy, quotas: {}, decisions: [] }))),
+    fetchCompany: async () => null,
+    appendLog: async () => {},
+  });
+  const harness = createTestHarness({ manifest });
+  await plugin.definition.setup(harness.ctx);
+  try {
+    const running = harness.performAction("reconcile", {});
+    await new Promise((r) => setImmediate(r));
+    const snap = await harness.getData("snapshot", {});
+    assert.equal(snap.ok, true);
+    assert.equal(snap.reconciling, true);
+    assert.equal(probes, 0);
+    finishCheck();
+    await running;
+  } finally {
+    await plugin.definition.onShutdown();
+  }
+});

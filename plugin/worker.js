@@ -10,6 +10,7 @@ import {
   DEFAULT_POLICY_PATH,
   appendLog,
   buildDashboardSnapshot,
+  catalogWorkStatus,
   inspectStatus,
   loadPolicy,
   loadState,
@@ -39,6 +40,8 @@ export function codeChangedSince(loadedAtMs, root = REPO_ROOT) {
   });
 }
 const SAVED_STATE_FRESH_MS = 180_000;
+// Refresh re-reads the providers only when the last reading is older than this.
+const REFRESH_MIN_AGE_MS = 60_000;
 
 function emptyErrorSnapshot(policyPath, errorMessage, meta = {}) {
   return {
@@ -77,6 +80,7 @@ export function createQuotaRouterPlugin(deps = {}) {
     loadState: deps.loadState ?? loadState,
     runReconcileOnce: deps.runReconcileOnce ?? runReconcileOnce,
     runCatalogAction: deps.runCatalogAction ?? runCatalogAction,
+    catalogWorkStatus: deps.catalogWorkStatus ?? catalogWorkStatus,
     defaultPolicyPath: deps.defaultPolicyPath ?? DEFAULT_POLICY_PATH,
     acquireLock: deps.acquireLock ?? ((opts) => acquireRouterLock(opts)),
     releaseLock: deps.releaseLock ?? ((opts) => releaseRouterLock(opts)),
@@ -235,6 +239,7 @@ export function createQuotaRouterPlugin(deps = {}) {
     }
 
     await syncAlertsBestEffort(res, savedState);
+    followCatalogWork(res.catalogWork);
     return { res, agentsById, savedState };
   }
 
@@ -276,6 +281,17 @@ export function createQuotaRouterPlugin(deps = {}) {
     })();
 
     return inFlightReconcile;
+  }
+
+  /** When a background scan or analysis finishes, show it, and re-check if it changed the table. */
+  function onCatalogWorkDone(out) {
+    cachedInspect = null;
+    if (out?.policyChanged) scheduleDebouncedReconcile("catalog:auto-apply", 500);
+  }
+
+  function followCatalogWork(work) {
+    if (!work || typeof work.then !== "function") return;
+    work.then(onCatalogWorkDone, () => {});
   }
 
   function scheduleDebouncedReconcile(trigger, delayMs = 2000) {
@@ -324,14 +340,17 @@ export function createQuotaRouterPlugin(deps = {}) {
           loadedState?.quotas &&
           Object.keys(loadedState.quotas).length > 0;
 
-        if (hasUsableSavedQuotas) {
+        // While a check is running it will save fresh readings in a few seconds:
+        // show the saved ones now instead of probing the providers a second time.
+        const checkRunning = Boolean(inFlightReconcile) && loadedState?.quotas && Object.keys(loadedState.quotas).length > 0;
+        if (hasUsableSavedQuotas || checkRunning) {
           policy = loadedPolicy;
           quotas = loadedState.quotas;
           savedState = loadedState;
           const agents = await api.fetchAgents(policy.paperclipBaseUrl, policy.companyId);
           agentsById = new Map(agents.map((a) => [a.id, a]));
           cachedInspect = {
-            atMs: now - Math.min(stateAgeMs, CACHE_TTL_MS),
+            atMs: now - Math.min(Number.isFinite(stateAgeMs) ? Math.max(0, stateAgeMs) : CACHE_TTL_MS, CACHE_TTL_MS),
             policyPath,
             policy,
             quotas,
@@ -386,7 +405,7 @@ export function createQuotaRouterPlugin(deps = {}) {
           lastRunSummary,
         },
       });
-      return { ...snapshot, companyPrefix };
+      return { ...snapshot, companyPrefix, catalogWork: api.catalogWorkStatus() };
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       lastError = message;
@@ -427,8 +446,12 @@ export function createQuotaRouterPlugin(deps = {}) {
         return getSnapshot({ fresh: params?.fresh === true });
       });
 
+      // Refresh re-reads the providers (Gemini takes ~6 s) only when the last
+      // reading is over a minute old; otherwise it returns that reading at once.
       ctx.actions.register("refresh", async () => {
-        return getSnapshot({ fresh: true });
+        const saved = await api.loadState().catch(() => null);
+        const lastMs = Math.max(cachedInspect?.atMs ?? 0, Date.parse(saved?.lastCheckedAt ?? "") || 0);
+        return getSnapshot({ fresh: Date.now() - lastMs > REFRESH_MIN_AGE_MS });
       });
 
       ctx.actions.register("dry-run", async () => {
@@ -486,7 +509,7 @@ export function createQuotaRouterPlugin(deps = {}) {
       ctx.actions.register("catalog", async (params) => {
         const { kind, ...rest } = params ?? {};
         const policyPath = resolvePolicyPath();
-        const out = await api.runCatalogAction(kind, rest, { policyPath });
+        const out = await api.runCatalogAction(kind, rest, { policyPath, onBackgroundDone: onCatalogWorkDone });
         cachedInspect = null;
         if (["approve", "undo", "rollback", "promote", "accept-agent"].includes(kind)) {
           scheduleDebouncedReconcile(`catalog:${kind}`, 500);
