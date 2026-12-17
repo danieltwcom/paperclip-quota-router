@@ -1615,6 +1615,29 @@ function AgentConfigRow({ agent, draft, options, chain, baseChain, update }) {
         "div",
         { style: { display: "flex", flexWrap: "wrap", alignItems: "center", gap: "6px" } },
         h(Muted, { style: { color: TONES.warn.fg } }, `Leftover settings for ${leftovers.join(", ")} (not in its chain, so they do nothing)`),
+        ...leftovers
+          .map((oldId) => {
+            // A newer model of the same provider took its place: offer to carry the settings over.
+            const provider = modelProvider(draft, oldId);
+            const target = ids.find((id) => id !== oldId && modelProvider(draft, id) === provider && !agent.overrides?.[id]);
+            if (!provider || !target) return null;
+            return h(
+              Button,
+              {
+                key: `move-${oldId}`,
+                title: `Use ${oldId}'s settings for ${target}`,
+                onClick: () =>
+                  update((a) => {
+                    const overrides = { ...(a.overrides ?? {}) };
+                    overrides[target] = overrides[oldId];
+                    delete overrides[oldId];
+                    return { ...a, overrides };
+                  }),
+              },
+              `Move to ${target}`,
+            );
+          })
+          .filter(Boolean),
         h(
           Button,
           {
@@ -1728,6 +1751,324 @@ function GuardsSection({ draft, setDraft }) {
   );
 }
 
+// ---- Models ---------------------------------------------------------------
+
+const STATUS_LABELS = { active: "active", on_hold: "on hold", retired: "retired" };
+
+function moveRow(models, index, dir) {
+  const row = models[index];
+  const peers = models.map((m, i) => ({ m, i })).filter(({ m }) => m.provider === row.provider && Number(m.rank) === Number(row.rank));
+  const at = peers.findIndex(({ i }) => i === index);
+  const other = peers[at + dir];
+  if (!other) return models;
+  const next = [...models];
+  next[index] = other.m;
+  next[other.i] = row;
+  return next;
+}
+
+function ModelChip({ m, index, draft, setDraft, options, isNew, locked, maxRank }) {
+  const setRow = (patch) =>
+    setDraft((d) => ({
+      ...d,
+      models: d.models.map((x, i) => {
+        if (i !== index) return x;
+        const next = { ...x, ...patch };
+        for (const [k, v] of Object.entries(patch)) if (v === undefined) delete next[k];
+        return next;
+      }),
+    }));
+  const peers = draft.models.filter((x) => x.provider === m.provider && Number(x.rank) === Number(m.rank));
+  const pos = peers.indexOf(m);
+  const smoke = options.smoke?.[`${m.provider}:${m.id}`];
+  const efforts = options.efforts?.[m.provider];
+  const groups = Object.keys(draft.roleGroups);
+  const toggleGroup = (g, on) => {
+    const list = (m.groups ?? []).filter((x) => x !== g);
+    const next = on ? [...list, g] : list;
+    setRow({ groups: next.length ? next : undefined });
+  };
+  return h(
+    "div",
+    {
+      style: {
+        display: "grid",
+        gap: "4px",
+        padding: "6px 8px",
+        borderRadius: "6px",
+        border: `1px solid ${isNew ? TONES.info.border : BORDER}`,
+        opacity: m.status === "active" ? 1 : 0.7,
+        minWidth: 0,
+      },
+    },
+    h(
+      "div",
+      { style: { display: "flex", flexWrap: "wrap", alignItems: "center", gap: "4px" } },
+      h(Mono, null, m.id),
+      isNew && h(Badge, { tone: "info" }, "new"),
+      peers.length > 1 && h(Badge, { tone: "muted", title: "Preference among this provider's models at this rank" }, pos === 0 ? "preferred" : `choice ${pos + 1}`),
+      m.status !== "active" && h(Badge, { tone: m.status === "on_hold" ? "warn" : "muted" }, STATUS_LABELS[m.status] ?? m.status),
+      smoke && h(Badge, { tone: smoke.ok ? "ok" : "error", title: smoke.detail ?? "" }, smoke.ok ? "tested" : "test failed"),
+    ),
+    h(
+      "div",
+      { style: { display: "flex", flexWrap: "wrap", alignItems: "center", gap: "4px" } },
+      h(Select, { value: String(m.rank), disabled: locked, onChange: (v) => setRow({ rank: Number(v) }), options: Array.from({ length: maxRank + 1 }, (_, i) => [String(i + 1), `rank ${i + 1}`]) }),
+      h(Select, { value: m.status, disabled: locked, onChange: (v) => setRow({ status: v }), options: Object.entries(STATUS_LABELS) }),
+      efforts &&
+        h(Select, {
+          value: m.effort ?? "",
+          disabled: locked,
+          onChange: (v) => setRow({ effort: v || undefined }),
+          options: [["", "effort: high (default)"], ...efforts.map((e) => [e, `effort: ${e}`]), ...(m.effort && !efforts.includes(m.effort) ? [[m.effort, `effort: ${m.effort}`]] : [])],
+        }),
+      peers.length > 1 && h(Button, { disabled: locked || pos === 0, title: "Prefer this model", onClick: () => setDraft((d) => ({ ...d, models: moveRow(d.models, index, -1) })) }, "↑"),
+      peers.length > 1 && h(Button, { disabled: locked || pos === peers.length - 1, title: "Prefer it less", onClick: () => setDraft((d) => ({ ...d, models: moveRow(d.models, index, 1) })) }, "↓"),
+      isNew && h(Button, { onClick: () => setDraft((d) => ({ ...d, models: d.models.filter((_, i) => i !== index) })) }, "Remove"),
+    ),
+    h(
+      "details",
+      null,
+      h("summary", { style: { fontSize: "11px", color: MUTED, cursor: "pointer" } }, m.groups?.length ? `only for ${m.groups.join(", ")}` : "used by all groups"),
+      h(
+        "div",
+        { style: { display: "flex", flexWrap: "wrap", gap: "8px", paddingTop: "4px" } },
+        groups.map((g) => h(Toggle, { key: g, checked: (m.groups ?? []).includes(g), disabled: locked, label: g, onChange: (on) => toggleGroup(g, on) })),
+      ),
+    ),
+  );
+}
+
+function AddModel({ draft, setDraft, options, locked }) {
+  const [provider, setProvider] = useState("codex");
+  const [model, setModel] = useState("");
+  const [rank, setRank] = useState("1");
+  const inTable = new Set(draft.models.filter((m) => m.provider === provider).map((m) => m.id));
+  const offered = (options.available?.[provider] ?? []).filter((id) => !inTable.has(id));
+  const id = model.trim();
+  const add = () => {
+    const row = { id, provider, rank: Number(rank), status: "active" };
+    setDraft((d) => {
+      // Like an AI "add": goes before existing rows of the same provider and rank, so it's preferred.
+      const at = d.models.findIndex((m) => m.provider === provider && Number(m.rank) === row.rank && !m.groups);
+      const models = [...d.models];
+      if (at >= 0) models.splice(at, 0, row);
+      else models.push(row);
+      return { ...d, models };
+    });
+    setModel("");
+  };
+  return h(
+    "div",
+    { style: { display: "flex", flexWrap: "wrap", alignItems: "end", gap: "8px" } },
+    h(Field, { label: "Provider" }, h(Select, { value: provider, disabled: locked, onChange: (v) => { setProvider(v); setModel(""); }, options: (options.providers ?? ["claude", "codex", "gemini"]).map((p) => [p, PROVIDER_LABELS[p] ?? p]) })),
+    h(
+      Field,
+      { label: "Model", hint: offered.length ? "found by the last scan, or type one" : "type the model id" },
+      h("input", { list: "qr-offered-models", value: model, disabled: locked, placeholder: offered[0] ?? "model id", onChange: (e) => setModel(e.target.value), style: { ...inputStyle, width: "220px" } }),
+      h("datalist", { id: "qr-offered-models" }, offered.map((o) => h("option", { key: o, value: o }))),
+    ),
+    h(Field, { label: "Rank" }, h(Select, { value: rank, disabled: locked, onChange: setRank, options: [1, 2, 3, 4].map((r) => [String(r), `rank ${r}`]) })),
+    h(Button, { disabled: locked || !/^[\w.:@/-]{2,80}$/.test(id) || inTable.has(id), onClick: add }, "Add model"),
+  );
+}
+
+function ModelsSection({ draft, setDraft, options, baseModels, locked }) {
+  const providers = options.providers ?? ["claude", "codex", "gemini"];
+  const ranks = [...new Set(draft.models.map((m) => Number(m.rank)))].sort((a, b) => a - b);
+  const maxRank = Math.max(1, ...ranks);
+  const baseKeys = new Set((baseModels ?? []).map((m) => `${m.provider}:${m.id}`));
+  return h(
+    Panel,
+    null,
+    h(SectionTitle, null, "Model ranking"),
+    h(Muted, null, "Rank 1 is the best. Agents try every same-rank model across subscriptions before dropping a rank. Retired models stay listed so you can bring them back."),
+    locked && h(Muted, { style: { color: TONES.info.fg } }, "Locked while a model change rolls out."),
+    ranks.map((rank) =>
+      h(
+        "div",
+        { key: rank, style: { display: "grid", gap: "6px", paddingBottom: "8px", borderBottom: `1px solid ${BORDER}` } },
+        h("span", { style: { fontSize: "11px", fontWeight: 600, color: MUTED } }, `Rank ${rank}${rank === 1 ? " (best)" : ""}`),
+        h(
+          "div",
+          { style: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(240px, 1fr))", gap: "8px" } },
+          providers.map((p) =>
+            h(
+              "div",
+              { key: p, style: { display: "grid", gap: "4px", alignContent: "start", minWidth: 0 } },
+              h("span", { style: { fontSize: "11px", color: MUTED } }, PROVIDER_LABELS[p] ?? p),
+              ...draft.models
+                .map((m, index) => ({ m, index }))
+                .filter(({ m }) => m.provider === p && Number(m.rank) === rank)
+                .map(({ m, index }) =>
+                  h(ModelChip, { key: `${p}:${m.id}`, m, index, draft, setDraft, options, isNew: !baseKeys.has(`${p}:${m.id}`), locked, maxRank }),
+                ),
+            ),
+          ),
+        ),
+      ),
+    ),
+    h(SectionTitle, null, "Add a model"),
+    h(AddModel, { draft, setDraft, options, locked }),
+    h(Muted, null, "A model only goes active after it answers a one-line test prompt through its real CLI. That runs when you apply."),
+  );
+}
+
+// ---- Fallback order -------------------------------------------------------
+
+function GroupCard({ name, def, draft, setDraft, providersAll, locked }) {
+  const users = draft.agents.filter((a) => a.roleGroup === name).length;
+  const usedByModels = draft.models.some((m) => (m.groups ?? []).includes(name));
+  const ranks = Object.keys(def.ranks ?? {}).sort((a, b) => Number(a) - Number(b));
+  const setDef = (fn) => setDraft((d) => ({ ...d, roleGroups: { ...d.roleGroups, [name]: fn(d.roleGroups[name]) } }));
+  const setRank = (r, list) => setDef((g) => ({ ...g, ranks: { ...g.ranks, [r]: list } }));
+  const missingRanks = [1, 2, 3, 4, 5].map(String).filter((r) => !ranks.includes(r));
+  return h(
+    Panel,
+    null,
+    h(
+      "div",
+      { style: { display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: "8px" } },
+      h("span", { style: { fontSize: "13px", fontWeight: 600 } }, name, h("span", { style: { color: MUTED, fontWeight: 400, fontSize: "11px" } }, ` ${users} agent${users === 1 ? "" : "s"}`)),
+      h(
+        "span",
+        { style: { display: "inline-flex", flexWrap: "wrap", alignItems: "center", gap: "8px" } },
+        h(Select, {
+          value: def.priority ?? "standard",
+          disabled: locked,
+          onChange: (v) =>
+            setDef((g) => {
+              const next = { ...g, priority: v };
+              if (v === "standard") delete next.priority;
+              return next;
+            }),
+          options: ["critical", "standard", "flexible"].map((t) => [t, `tier: ${TIER_LABELS[t]}`]),
+        }),
+        h(Toggle, {
+          checked: Boolean(def.softShiftPeak),
+          disabled: locked,
+          label: "soft shift",
+          title: "At the soft limit, move to a healthier same-rank peer before the hard limit",
+          onChange: (v) =>
+            setDef((g) => {
+              const next = { ...g, softShiftPeak: v };
+              if (!v) delete next.softShiftPeak;
+              return next;
+            }),
+        }),
+        h(
+          Button,
+          {
+            disabled: locked || users > 0 || usedByModels,
+            title: users > 0 ? "Move its agents to another group first" : usedByModels ? "A model is limited to this group" : "Delete this group",
+            onClick: () =>
+              setDraft((d) => {
+                const roleGroups = { ...d.roleGroups };
+                delete roleGroups[name];
+                return { ...d, roleGroups };
+              }),
+          },
+          "Delete",
+        ),
+      ),
+    ),
+    ranks.map((r) => {
+      const list = def.ranks[r] ?? [];
+      const missing = providersAll.filter((p) => !list.includes(p));
+      const move = (i, dir) => {
+        const next = [...list];
+        [next[i], next[i + dir]] = [next[i + dir], next[i]];
+        setRank(r, next);
+      };
+      return h(
+        "div",
+        { key: r, style: { display: "flex", flexWrap: "wrap", alignItems: "center", gap: "6px", fontSize: "12px" } },
+        h("span", { style: { width: "52px", color: MUTED } }, `Rank ${r}`),
+        list.map((p, i) =>
+          h(
+            "span",
+            { key: p, style: { display: "inline-flex", alignItems: "center", gap: "2px", padding: "2px 4px", border: `1px solid ${BORDER}`, borderRadius: "6px" } },
+            h(Button, { disabled: locked || i === 0, title: "Try earlier", onClick: () => move(i, -1) }, "←"),
+            h("span", { style: { padding: "0 4px" } }, `${i + 1}. ${PROVIDER_LABELS[p] ?? p}`),
+            h(Button, { disabled: locked || i === list.length - 1, title: "Try later", onClick: () => move(i, 1) }, "→"),
+            h(Button, { disabled: locked || list.length === 1, title: "Don't use this provider at this rank", onClick: () => setRank(r, list.filter((x) => x !== p)) }, "×"),
+          ),
+        ),
+        missing.length > 0 &&
+          h(Select, {
+            value: "",
+            disabled: locked,
+            onChange: (v) => v && setRank(r, [...list, v]),
+            options: [["", "+ provider"], ...missing.map((p) => [p, PROVIDER_LABELS[p] ?? p])],
+          }),
+        ranks.length > 1 &&
+          h(
+            Button,
+            {
+              disabled: locked,
+              title: "Remove this rank from the group",
+              onClick: () =>
+                setDef((g) => {
+                  const next = { ...g.ranks };
+                  delete next[r];
+                  return { ...g, ranks: next };
+                }),
+            },
+            "Remove rank",
+          ),
+      );
+    }),
+    missingRanks.length > 0 &&
+      h(
+        "div",
+        null,
+        h(Select, {
+          value: "",
+          disabled: locked,
+          onChange: (v) => v && setRank(v, [...providersAll]),
+          options: [["", "+ add a rank"], ...missingRanks.map((r) => [r, `rank ${r}`])],
+        }),
+      ),
+  );
+}
+
+function FallbackSection({ draft, setDraft, options, locked }) {
+  const providersAll = options.providers ?? ["claude", "codex", "gemini"];
+  const [newName, setNewName] = useState("");
+  const [copyFrom, setCopyFrom] = useState(Object.keys(draft.roleGroups)[0] ?? "");
+  const name = newName.trim();
+  const valid = /^[a-z][a-z0-9_]{0,39}$/.test(name) && !draft.roleGroups[name];
+  return h(
+    "div",
+    { style: { display: "grid", gap: "10px" } },
+    h(
+      Panel,
+      null,
+      h(SectionTitle, null, "Fallback order by role group"),
+      h(Muted, null, "For each rank, agents in a group try providers left to right. A pinned agent starts on its pin, then follows this order."),
+      locked && h(Muted, { style: { color: TONES.info.fg } }, "Locked while a model change rolls out."),
+      h(
+        "div",
+        { style: { display: "flex", flexWrap: "wrap", alignItems: "end", gap: "8px" } },
+        h(Field, { label: "New group name", hint: "lowercase, digits and _" }, h("input", { value: newName, disabled: locked, onChange: (e) => setNewName(e.target.value), placeholder: "e.g. claude_review", style: { ...inputStyle, width: "180px" } })),
+        h(Field, { label: "Copy order from" }, h(Select, { value: copyFrom, disabled: locked, onChange: setCopyFrom, options: Object.keys(draft.roleGroups).map((g) => [g, g]) })),
+        h(
+          Button,
+          {
+            disabled: locked || !valid || !draft.roleGroups[copyFrom],
+            onClick: () => {
+              setDraft((d) => ({ ...d, roleGroups: { ...d.roleGroups, [name]: cloneJson(d.roleGroups[copyFrom]) } }));
+              setNewName("");
+            },
+          },
+          "Create group",
+        ),
+      ),
+    ),
+    Object.entries(draft.roleGroups).map(([g, def]) => h(GroupCard, { key: g, name: g, def, draft, setDraft, providersAll, locked })),
+  );
+}
+
 // ---- Change bar and preview ----------------------------------------------
 
 function PreviewPanel({ preview, confirm, setConfirm, careful, setCareful }) {
@@ -1750,6 +2091,8 @@ function PreviewPanel({ preview, confirm, setConfirm, careful, setCareful }) {
         preview.warnings.map((w, i) => h(Muted, { key: i, style: { color: TONES.warn.fg } }, `• ${w}`)),
         h(Toggle, { checked: confirm, onChange: setConfirm, label: "I've read these; save anyway" }),
       ),
+    preview.existingWarnings?.length > 0 &&
+      h(Muted, null, `Already in policy.json before this edit (no confirm needed): ${preview.existingWarnings.join("; ")}`),
     preview.needsSmoke?.length > 0 && h(Muted, { style: { color: TONES.info.fg } }, `On save, ${preview.needsSmoke.join(", ")} must answer a one-line test prompt first (this can take a minute).`),
     h(
       "div",
@@ -1825,6 +2168,8 @@ function ChangeBar({ count, preview, busy, open, setOpen, onDiscard, onApply, co
 
 const SECTIONS = [
   ["agents", "Agents"],
+  ["models", "Models"],
+  ["fallback", "Fallback order"],
   ["guards", "Guards"],
 ];
 
@@ -1973,6 +2318,8 @@ export function QuotaRouterSettingsPage({ context }) {
       SECTIONS.map(([key, label]) => h(Button, { key, variant: section === key ? "primary" : "default", onClick: () => setSection(key) }, label)),
     ),
     section === "agents" && h(AgentsSection, { draft, setDraft, options: base.options ?? {}, chains, baseChains: base.chains }),
+    section === "models" && h(ModelsSection, { draft, setDraft, options: base.options ?? {}, baseModels: base.view.models, locked: base.rolloutActive }),
+    section === "fallback" && h(FallbackSection, { draft, setDraft, options: base.options ?? {}, locked: base.rolloutActive }),
     section === "guards" && h(GuardsSection, { draft, setDraft }),
     dirty &&
       h(ChangeBar, {

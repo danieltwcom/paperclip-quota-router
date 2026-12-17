@@ -437,3 +437,17 @@ test("config-apply with no changes saves nothing", async () => {
   assert.equal(result.saved, false);
   assert.equal(fs.existsSync(path.join(sb.dir, "backups")), false);
 });
+
+test("warnings the saved policy already has don't need a confirm on later edits", async () => {
+  const policy = fixturePolicy();
+  policy.agents.find((a) => a.id === A.qa).overrides = { "claude-haiku-9": { effort: "high" } }; // leftover
+  const sb = await sandbox(policy);
+  const { result: read } = await runCatalogAction("config-read", {}, sb.opts());
+  assert.equal(read.warnings.length, 1);
+  agentView(read.view, A.ceo).priority = "critical";
+  const { result: preview } = await runCatalogAction("config-preview", { view: read.view, baseVersion: read.version }, sb.opts());
+  assert.deepEqual(preview.warnings, []);
+  assert.equal(preview.existingWarnings.length, 1);
+  const { result } = await runCatalogAction("config-apply", { view: read.view, baseVersion: read.version }, sb.opts());
+  assert.equal(result.saved, true);
+});
