@@ -46,3 +46,14 @@ test("a codex agent without the Windows env needs config hygiene (only on Window
   const bound = { adapterType: "codex_local", adapterConfig: { ...cfg, env: Object.fromEntries(Object.entries(cfg.env).map(([k, v]) => [k, { type: "plain", value: v }])) } };
   assert.equal(needsConfigHygiene(bound, codexProfile, commands, cwd), false);
 });
+
+test("redacted env values from Paperclip's API count as set (no re-apply loop)", () => {
+  const cfg = buildCleanAdapterConfig({ currentConfig: {}, profile: codexProfile, commands, cwd });
+  const redacted = { adapterType: "codex_local", adapterConfig: { ...cfg, env: Object.fromEntries(Object.keys(cfg.env).map((k) => [k, { type: "plain", value: "***REDACTED***" }])) } };
+  assert.equal(needsConfigHygiene(redacted, codexProfile, commands, cwd), false);
+  if (process.platform === "win32") {
+    const missingOne = { ...redacted, adapterConfig: { ...redacted.adapterConfig, env: { ...redacted.adapterConfig.env } } };
+    delete missingOne.adapterConfig.env.SystemRoot;
+    assert.equal(needsConfigHygiene(missingOne, codexProfile, commands, cwd), true);
+  }
+});
