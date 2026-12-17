@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 
-import { buildCleanAdapterConfig, selectProfileForAgent } from "../src/planner.js";
+import { buildCleanAdapterConfig, selectProfileForAgent, windowsShellEnv } from "../src/planner.js";
 import {
   detectReactiveQuotaFailures,
   parseAgyUsageOutput,
@@ -299,7 +299,9 @@ test("buildCleanAdapterConfig strips legacy keys and '***REDACTED***' while enfo
   assert.equal(codexCfg.effort, undefined);
   assert.equal(codexCfg.dangerouslySkipPermissions, undefined);
   assert.equal(codexCfg.fallbackToGeminiApiKey, undefined);
-  assert.deepEqual(codexCfg.env, {});
+  // Old env (the Gemini secret ref) is dropped; codex gets only the Windows shell vars (none off Windows).
+  assert.deepEqual(codexCfg.env, windowsShellEnv());
+  assert.equal(codexCfg.env.GEMINI_API_KEY, undefined);
   assert.equal(codexCfg.timeoutSec, 7200);
 
   const apCeo = policy.agents.find((a) => a.name === "CEO");
