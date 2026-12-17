@@ -572,6 +572,88 @@ function AdvisorModelPicker({ s, busy, act }) {
   );
 }
 
+const RUN_TRIGGER_LABELS = { manual: "run by you", new_models: "new model appeared", schedule: "scheduled" };
+
+/** Outcome of one AI analysis run: badge tone + label, and the text to show under it. */
+function describeAdvisorRun(run) {
+  if (!run) return null;
+  if (!run.ok) return { tone: "error", label: "Failed", text: run.error || "The analysis did not finish." };
+  const summary = String(run.summary ?? "").trim();
+  if (run.outcome === "no_changes") {
+    return { tone: "ok", label: "No changes needed", text: summary || "The AI looked at the table and suggested no changes. It gave no explanation." };
+  }
+  if (run.outcome === "suggested" || run.outcome === "blocked") {
+    const n = run.changeCount ?? 0;
+    const what = `${n} change${n === 1 ? "" : "s"}`;
+    if (run.outcome === "blocked") {
+      return { tone: "error", label: `Suggested ${what}, blocked`, text: [summary, run.error ? `Blocked: ${run.error}` : null].filter(Boolean).join(" ") };
+    }
+    const status = {
+      pending: "Waiting for your approval below.",
+      applied: "Applied.",
+      rejected: "You rejected it.",
+    }[run.suggestionStatus];
+    return { tone: run.suggestionStatus === "pending" ? "warn" : "info", label: `Suggested ${what}`, text: [summary, status].filter(Boolean).join(" ") };
+  }
+  // Runs saved before results were kept only know they finished.
+  return { tone: "muted", label: "Finished", text: "This run happened before results were saved, so there is nothing more to show." };
+}
+
+/** Always-visible result of the latest AI analysis, including "no changes needed". */
+function AnalysisResultPanel({ advisor, now, busy }) {
+  const [latest, ...earlier] = advisor.runs ?? [];
+  const d = describeAdvisorRun(latest);
+  return h(
+    Panel,
+    { style: d ? { borderColor: TONES[d.tone]?.border ?? BORDER } : undefined },
+    h(
+      SectionTitle,
+      {
+        right: latest
+          ? [
+              formatAgo(latest.at, now),
+              latest.model,
+              latest.tokens ? `${latest.tokens.toLocaleString()} tokens` : null,
+              RUN_TRIGGER_LABELS[latest.trigger] ?? latest.trigger,
+            ]
+              .filter(Boolean)
+              .join(" · ")
+          : null,
+      },
+      "Latest AI analysis",
+    ),
+    busy === "analyze" && h(Muted, { style: { color: TONES.info.fg } }, "Running a new analysis now…"),
+    !latest
+      ? h(Muted, null, "No AI analysis has run yet. Press Run AI analysis now, and the result shows here even when nothing needs to change.")
+      : h(
+          "div",
+          { style: { display: "grid", gap: "4px" } },
+          h("div", null, h(Badge, { tone: d.tone, title: formatLocal(latest.at) }, d.label)),
+          h("div", { style: { fontSize: "12px", lineHeight: 1.5, overflowWrap: "anywhere", whiteSpace: "pre-wrap" } }, d.text),
+        ),
+    earlier.length > 0 &&
+      h(
+        "div",
+        { style: { display: "grid", gap: "3px", paddingTop: "4px", borderTop: `1px solid ${BORDER}` } },
+        h(Muted, null, "Earlier runs"),
+        earlier.map((r, i) => {
+          const e = describeAdvisorRun(r);
+          return h(
+            "div",
+            { key: `${r.at}-${i}`, style: { display: "flex", gap: "6px", alignItems: "baseline", fontSize: "11px", minWidth: 0 } },
+            h("span", { style: { color: MUTED, flex: "none", width: "70px" }, title: formatLocal(r.at) }, formatAgo(r.at, now)),
+            h(Badge, { tone: e.tone }, e.label),
+            h(
+              "span",
+              { title: e.text, style: { color: MUTED, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } },
+              e.text,
+            ),
+          );
+        }),
+      ),
+  );
+}
+
 function ModelsPanel({ catalog, now, busy, act }) {
   const [hours, setHours] = useState(null);
   const [estimate, setEstimate] = useState(null);
@@ -686,6 +768,9 @@ function ModelsPanel({ catalog, now, busy, act }) {
       ),
       catalog.lastError && h(Muted, { style: { color: TONES.warn.fg } }, catalog.lastError),
     ),
+
+    // Result of the latest AI analysis, shown after every run.
+    h(AnalysisResultPanel, { advisor: catalog.advisor, now, busy }),
 
     // Rollout
     catalog.rollout &&
@@ -1002,7 +1087,7 @@ export function QuotaRouterDashboardWidget({ context }) {
                 ? r.error
                 : r?.suggestion
                   ? `Suggestion ready${r.tokens ? ` (${r.tokens.toLocaleString()} tokens)` : ""}`
-                  : `No changes suggested${r?.tokens ? ` (${r.tokens.toLocaleString()} tokens)` : ""}`
+                  : `No changes needed${r?.tokens ? ` (${r.tokens.toLocaleString()} tokens)` : ""}. See Latest AI analysis for why.`
               : kind === "scan"
                 ? `${r?.newModels?.length ?? 0} new, ${r?.goneModels?.length ?? 0} gone`
                 : "Done";
