@@ -59,11 +59,18 @@ export function windowsShellEnv(sourceEnv = process.env, platform = process.plat
   return out;
 }
 
+const REDACTED_VALUE = /^\*+REDACTED\*+$/;
+
 function codexEnvNeedsUpdate(cfgEnv, wanted) {
   const env = cfgEnv && typeof cfgEnv === "object" ? cfgEnv : {};
   for (const [key, value] of Object.entries(wanted)) {
     const have = env[key];
     const haveValue = typeof have === "string" ? have : (have && typeof have === "object" ? have.value : undefined);
+    if (typeof haveValue !== "string") return true;
+    // Paperclip's agent API redacts every env value ("***REDACTED***"), so a
+    // redacted value only tells us the key is set. Comparing it would re-apply
+    // the env on every check.
+    if (REDACTED_VALUE.test(haveValue)) continue;
     if (haveValue !== value) return true;
   }
   return false;
