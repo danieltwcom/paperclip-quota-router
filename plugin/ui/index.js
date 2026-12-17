@@ -426,6 +426,45 @@ const TIER_HELP = {
   flexible: "Flexible: gives way early (pool treated as full at 80%) so critical roles keep top models",
 };
 
+const STEP_LOOK = {
+  using: ["ok", "using"],
+  target: ["info", "moving here"],
+  full: ["error", "full"],
+  unknown: ["warn", "can't read"],
+  early: ["warn", "skipped early"],
+  waiting: ["info", "waiting to return"],
+  passed: ["muted", "usable"],
+  later: ["muted", "next if needed"],
+};
+
+/** "Why this model?": the agent's chain, step by step, with live usage. */
+export function WhyThisModel({ why }) {
+  if (!why?.steps?.length) return null;
+  return h(
+    "details",
+    null,
+    h("summary", { style: { fontSize: "11px", color: MUTED, cursor: "pointer" } }, "Why this model?"),
+    h(
+      "div",
+      { style: { display: "grid", gap: "3px", padding: "4px 0 2px 10px" } },
+      h(Muted, null, "It tries these in order and takes the first one that is usable:"),
+      why.steps.map((st, i) => {
+        const [tone, label] = STEP_LOOK[st.state] ?? ["muted", st.state];
+        return h(
+          "div",
+          { key: `${st.model}-${i}`, style: { display: "flex", flexWrap: "wrap", alignItems: "baseline", gap: "6px", fontSize: "11px" } },
+          h("span", { style: { color: MUTED, width: "16px", flex: "none" } }, `${i + 1}.`),
+          h(Badge, { tone }, label),
+          h(Mono, null, st.model),
+          h("span", { style: { color: MUTED } }, `rank ${st.rank}`),
+          st.text && h("span", null, st.text),
+          st.forecast && !/on track/.test(st.text ?? "") && h("span", { style: { color: MUTED } }, `· ${st.forecast}`),
+        );
+      }),
+    ),
+  );
+}
+
 function AgentRow({ a, showReason = true, onSetPriority = null, busy = false }) {
   const moved = a.isFailover || a.isDowngrade;
   return h(
@@ -489,7 +528,9 @@ function AgentRow({ a, showReason = true, onSetPriority = null, busy = false }) 
           : h(Mono, null, modelRef(a.adapterType, a.model)),
         a.effort ? h("span", { style: { fontSize: "11px" } }, ` · effort ${a.effort}`) : null,
       ),
-    showReason && a.reason && !/^peak quality active$/i.test(a.reason) && h(Muted, null, prettyReason(a.reason)),
+    showReason && a.reason && !/^(peak quality active|On its first choice, [^ ]+\.)$/i.test(a.reason) && h(Muted, null, prettyReason(a.reason)),
+    showReason && a.why?.nextModel && !a.deferred && h(Muted, { style: { color: TONES.info.fg } }, `Moves to ${a.why.nextModel} at the next check.`),
+    showReason && h(WhyThisModel, { why: a.why }),
   );
 }
 
@@ -1814,6 +1855,109 @@ function AgentsSection({ draft, setDraft, options, chains, baseChains }) {
 
 // ---- Guards ---------------------------------------------------------------
 
+// ---- How switching works ---------------------------------------------------
+
+function switchingRules(g, mode) {
+  const t = g.thresholds;
+  const f = g.flexible;
+  const forecast = g.forecast.enabled ? ` or when the forecast says it will be full within ${g.forecast.leadHours} h` : "";
+  const share = Math.round((g.balance.maxShare ?? 0.6) * 100);
+  const peer =
+    mode === "simple"
+      ? `When it has to move within a rank, it takes the least used subscription right now${g.balance.enabled ? `, skipping one that already carries ${share}% of agents` : ""}.`
+      : g.balance.enabled
+        ? `When it has to move within a rank, it takes the subscription with the most usage left per hour before its reset, skipping one that already carries ${share}% of agents.`
+        : "When it has to move within a rank, it takes the next model in its chain.";
+  return [
+    "Every 3 minutes, each idle agent starts at the top of its chain: its pin if it has one, then its group's order, best rank first.",
+    `It skips a model whose subscription is full: ${t.hardPct}% or more, a usage-limit error in the last ${t.reactiveCooldownMin} minutes, or usage that can't be read.`,
+    mode === "simple"
+      ? `It can also leave a model early, but only for another model of the same rank, never a lower one. The tier alone decides: Critical leaves only when full. Standard leaves at ${t.softPct}%${forecast}. Flexible leaves at ${f.softPct}% and counts ${f.hardPct}% as full.`
+      : `It can also leave a model early, but only for another model of the same rank, never a lower one: at ${t.softPct}% when its group has "soft shift" on${forecast}. Critical agents never leave early. Flexible agents count ${f.hardPct}% as full and ${f.softPct}% as the soft limit.`,
+    `${peer} An agent already on a usable model of the same rank stays where it is, because every switch starts a new session.`,
+    `It goes back to a better model only once that subscription is at ${t.restorePct}% or less (${f.restorePct}% for Flexible), so agents don't bounce back and forth.`,
+    "A running agent finishes its task before it moves.",
+  ];
+}
+
+function DryRunList({ sim, max = 12 }) {
+  if (!sim) return h(Muted, null, "Checking against the latest usage reading…");
+  if (sim.error) return h(Muted, { style: { color: TONES.warn.fg } }, `Dry run unavailable: ${sim.error}`);
+  if (sim.note) return h(Muted, null, sim.note);
+  if (!sim.moves.length) return h(Muted, null, `With the latest usage reading, all ${sim.checked} agents would stay where they'd be today.`);
+  return h(
+    "div",
+    { style: { display: "grid", gap: "4px" } },
+    h("div", { style: { fontSize: "12px", fontWeight: 600 } }, `With the latest usage reading, ${sim.moves.length} of ${sim.checked} agents would be placed differently`),
+    sim.moves.slice(0, max).map((m) =>
+      h(
+        "div",
+        { key: m.id, style: { display: "grid", gap: "1px", fontSize: "12px" } },
+        h("span", null, `${m.name}: `, h(Mono, null, `${m.before ?? "—"} → ${m.after ?? "—"}`)),
+        m.summary && h(Muted, null, m.summary),
+      ),
+    ),
+    sim.moves.length > max && h(Muted, null, `…and ${sim.moves.length - max} more`),
+  );
+}
+
+function SwitchingSection({ draft, setDraft, baseMode, sim }) {
+  const g = draft.guards;
+  const mode = g.switching?.mode === "simple" ? "simple" : "classic";
+  const setMode = (m) => setDraft((d) => ({ ...d, guards: { ...d.guards, switching: { ...(d.guards.switching ?? {}), mode: m } } }));
+  const card = (m, title, text) =>
+    h(
+      "button",
+      {
+        type: "button",
+        onClick: () => setMode(m),
+        "aria-pressed": mode === m,
+        style: {
+          textAlign: "left",
+          display: "grid",
+          gap: "4px",
+          padding: "10px",
+          borderRadius: "8px",
+          cursor: "pointer",
+          border: `1px solid ${mode === m ? TONES.info.border : BORDER}`,
+          backgroundColor: mode === m ? TONES.info.bg : "transparent",
+          color: "inherit",
+          font: "inherit",
+        },
+      },
+      h("span", { style: { fontSize: "13px", fontWeight: 600 } }, `${mode === m ? "● " : "○ "}${title}${baseMode === m ? " (in use)" : ""}`),
+      h(Muted, null, text),
+    );
+  return h(
+    "div",
+    { style: { display: "grid", gap: "10px" } },
+    h(
+      Panel,
+      null,
+      h(SectionTitle, null, "Rules"),
+      h(
+        "div",
+        { style: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(260px, 1fr))", gap: "8px" } },
+        card("classic", "Classic rules", "Today's behaviour. Early moves depend on each group's soft-shift switch; the replacement is picked by usage left per hour before reset."),
+        card("simple", "Simpler rules", "The tier alone decides early moves (no per-group switch), and the replacement is the least used subscription. Easier to predict."),
+      ),
+      h(Muted, null, "Nothing changes until you apply. The dry run below shows who would land somewhere different."),
+    ),
+    h(
+      Panel,
+      null,
+      h(SectionTitle, null, `How switching works (${mode === "simple" ? "simpler rules" : "classic rules"}, your numbers)`),
+      h(
+        "ol",
+        { style: { margin: 0, paddingLeft: "18px", display: "grid", gap: "4px", fontSize: "12px", lineHeight: 1.5 } },
+        switchingRules(g, mode).map((r, i) => h("li", { key: i }, r)),
+      ),
+      h(Muted, null, "On the dashboard, each agent's line says in plain words why it is on its model, and \"Why this model?\" under it shows its whole chain with live usage. The limits are under Guards."),
+    ),
+    h(Panel, null, h(SectionTitle, null, "Dry run"), mode === baseMode && !sim?.moves?.length ? h(Muted, null, "Pick the other rules above (or change anything else) to see which agents would move.") : h(DryRunList, { sim })),
+  );
+}
+
 function GuardsSection({ draft, setDraft }) {
   const g = draft.guards;
   const set = (section, key) => (v) => setDraft((d) => ({ ...d, guards: { ...d.guards, [section]: { ...d.guards[section], [key]: v } } }));
@@ -2274,9 +2418,12 @@ function GroupCard({ name, def, draft, setDraft, providersAll, locked, chains, b
         }),
         h(Toggle, {
           checked: Boolean(def.softShiftPeak),
-          disabled: locked,
+          disabled: locked || draft.guards?.switching?.mode === "simple",
           label: "soft shift",
-          title: "At the soft limit, move to a healthier same-rank peer before the hard limit",
+          title:
+            draft.guards?.switching?.mode === "simple"
+              ? "Not used with the simpler rules: the tier decides early moves (see How switching works)"
+              : "At the soft limit, move to a healthier same-rank peer before the hard limit",
           onChange: (v) =>
             setDef((g) => {
               const next = { ...g, softShiftPeak: v };
@@ -2429,7 +2576,7 @@ function FallbackSection({ draft, setDraft, options, locked, chains, baseChains 
 
 // ---- Change bar and preview ----------------------------------------------
 
-function PreviewPanel({ preview, confirm, setConfirm, careful, setCareful }) {
+function PreviewPanel({ preview, sim, confirm, setConfirm, careful, setCareful }) {
   if (!preview) return h(Muted, null, "Checking…");
   return h(
     "div",
@@ -2473,11 +2620,13 @@ function PreviewPanel({ preview, confirm, setConfirm, careful, setCareful }) {
         ),
         h(Muted, null, "Idle agents switch on the next check; running agents finish their work first."),
       ),
+    preview.errors.length === 0 &&
+      h("div", { style: { display: "grid", gap: "2px", paddingTop: "4px", borderTop: `1px solid ${BORDER}` } }, h("div", { style: { fontSize: "12px", fontWeight: 600 } }, "Dry run"), h(DryRunList, { sim, max: 8 })),
     preview.tableChanged && h(Toggle, { checked: careful, onChange: setCareful, label: "Roll out carefully: move one agent per group first and the rest after clean runs" }),
   );
 }
 
-function ChangeBar({ count, preview, busy, open, setOpen, onDiscard, onApply, confirm, setConfirm, careful, setCareful }) {
+function ChangeBar({ count, preview, sim, busy, open, setOpen, onDiscard, onApply, confirm, setConfirm, careful, setCareful }) {
   const switching = preview?.affected?.filter((a) => a.peakChanged).length ?? 0;
   const blocked = !preview || preview.errors.length > 0 || (preview.warnings.length > 0 && !confirm);
   return h(
@@ -2518,7 +2667,7 @@ function ChangeBar({ count, preview, busy, open, setOpen, onDiscard, onApply, co
         ),
       ),
     ),
-    open && h(PreviewPanel, { preview, confirm, setConfirm, careful, setCareful }),
+    open && h(PreviewPanel, { preview, sim, confirm, setConfirm, careful, setCareful }),
   );
 }
 
@@ -2528,6 +2677,7 @@ const SECTIONS = [
   ["agents", "Agents"],
   ["models", "Models"],
   ["fallback", "Fallback order"],
+  ["switching", "How switching works"],
   ["guards", "Guards"],
 ];
 
@@ -2539,6 +2689,7 @@ export function QuotaRouterSettingsPage({ context }) {
   const [base, setBase] = useState(null);
   const [draft, setDraft] = useState(null);
   const [preview, setPreview] = useState(null);
+  const [sim, setSim] = useState(null);
   const [section, setSection] = useState("agents");
   const [open, setOpen] = useState(false);
   const [confirm, setConfirm] = useState(false);
@@ -2574,16 +2725,29 @@ export function QuotaRouterSettingsPage({ context }) {
   useEffect(() => {
     if (!dirty) {
       setPreview(null);
+      setSim(null);
       setConfirm(false);
       return undefined;
     }
     const seq = ++previewSeq.current;
     const t = setTimeout(async () => {
+      let p = null;
       try {
-        const p = await runConfig({ kind: "preview", view: draft, baseVersion: base.version, companyId: context?.companyId });
+        p = await runConfig({ kind: "preview", view: draft, baseVersion: base.version, companyId: context?.companyId });
         if (seq === previewSeq.current) setPreview(p);
       } catch (err) {
         if (seq === previewSeq.current) setActionError(err?.message || String(err));
+      }
+      // Dry run: where agents would land with this draft and the latest usage reading.
+      if (!p || p.errors?.length) {
+        if (seq === previewSeq.current) setSim(null);
+        return;
+      }
+      try {
+        const r = await runConfig({ kind: "simulate", view: draft, companyId: context?.companyId });
+        if (seq === previewSeq.current) setSim(r);
+      } catch (err) {
+        if (seq === previewSeq.current) setSim({ error: err?.message || String(err) });
       }
     }, 400);
     return () => clearTimeout(t);
@@ -2678,11 +2842,13 @@ export function QuotaRouterSettingsPage({ context }) {
     section === "agents" && h(AgentsSection, { draft, setDraft, options: base.options ?? {}, chains, baseChains: base.chains }),
     section === "models" && h(ModelsSection, { draft, setDraft, options: base.options ?? {}, baseModels: base.view.models, locked: base.rolloutActive }),
     section === "fallback" && h(FallbackSection, { draft, setDraft, options: base.options ?? {}, locked: base.rolloutActive, chains, baseChains: base.chains }),
+    section === "switching" && h(SwitchingSection, { draft, setDraft, baseMode: base.view.guards?.switching?.mode === "simple" ? "simple" : "classic", sim: dirty ? sim : null }),
     section === "guards" && h(GuardsSection, { draft, setDraft }),
     dirty &&
       h(ChangeBar, {
         count: changeCount,
         preview,
+        sim,
         busy,
         open,
         setOpen,

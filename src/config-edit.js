@@ -12,7 +12,7 @@
 import { createHash } from "node:crypto";
 
 import { buildChain, catalogSettings, DEFAULT_CATALOG_SETTINGS, PROVIDERS, validateModelTable } from "./catalog.js";
-import { DEFAULT_PRIORITIES, PRIORITY_TIERS } from "./planner.js";
+import { DEFAULT_PRIORITIES, PRIORITY_TIERS, SWITCHING_MODES } from "./planner.js";
 import { DEFAULT_FORECAST } from "./forecast.js";
 import { DEFAULT_ALERT_SETTINGS } from "./alerts.js";
 
@@ -77,6 +77,10 @@ const GUARD_SECTIONS = {
   protectedModels: {
     read: (p) => [...catalogSettings(p).protectedModels],
     write: (p, v) => ({ ...p, catalog: { ...(p.catalog ?? {}), protectedModels: [...v] } }),
+  },
+  switching: {
+    read: (p) => ({ mode: p.switching?.mode ?? "classic" }),
+    write: (p, v) => ({ ...p, switching: { ...(p.switching ?? {}), ...v } }),
   },
   rollout: {
     read: (p) => ({ ...DEFAULT_CATALOG_SETTINGS.rollout, ...(p.catalog?.rollout ?? {}) }),
@@ -195,6 +199,7 @@ function checkGuards(g, errors) {
   if (![f.softPct, f.hardPct, f.restorePct].every(isInt) || !(f.restorePct >= 1 && f.restorePct < f.softPct && f.softPct < f.hardPct && f.hardPct <= 100)) {
     errors.push(`Flexible tier limits must be whole percentages with restore < soft < hard ≤ 100 (now ${f.restorePct} / ${f.softPct} / ${f.hardPct})`);
   }
+  if (g.switching && !SWITCHING_MODES.includes(g.switching.mode)) errors.push(`Switching rules must be one of ${SWITCHING_MODES.join(", ")}`);
   if (typeof g.forecast.enabled !== "boolean") errors.push("Forecast on/off must be true or false");
   if (!isNum(g.forecast.leadHours) || g.forecast.leadHours <= 0 || g.forecast.leadHours > 48) errors.push("Forecast lead time must be more than 0 and at most 48 hours");
   if (!isNum(g.forecast.windowHours) || g.forecast.windowHours < 0.5 || g.forecast.windowHours > 48) errors.push("Forecast window must be 0.5–48 hours");
@@ -341,6 +346,7 @@ const GUARD_LABELS = {
   forecast: { enabled: "Forecast", leadHours: "Forecast lead time (h)", windowHours: "Forecast window (h)" },
   balance: { enabled: "Load spreading", maxShare: "Load spreading max share" },
   alerts: { enabled: "Inbox alerts" },
+  switching: { mode: "Switching rules" },
   rollout: {
     canaryRuns: "Canary runs",
     canaryMaxHours: "Canary max hours",

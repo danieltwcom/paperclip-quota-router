@@ -21,7 +21,8 @@ function bucketStatus(bucketName, quotas, thresholds, reactiveBuckets = null) {
   return "healthy";
 }
 
-function evaluateProfile(profile, quotas, thresholds, reactiveBuckets) {
+/** How one profile's subscription(s) stand against an agent's limits. */
+export function evaluateProfile(profile, quotas, thresholds, reactiveBuckets = null) {
   const buckets = Array.isArray(profile.buckets) ? profile.buckets : [];
   let worstStatus = "healthy";
   let blockingBucket = null;
@@ -65,8 +66,9 @@ function evaluateProfile(profile, quotas, thresholds, reactiveBuckets) {
   return {
     hardBlocked: false,
     unknown: worstStatus === "unknown",
-    // Forecast pressure always prefers a healthy peer; plain soft pressure only where the profile opts in.
-    softBlocked: !thresholds.ignoreSoft && worstStatus === "soft" && (profile.softShiftToPeer === true || forecastHit),
+    // Forecast pressure always prefers a healthy peer; plain soft pressure only where the
+    // profile opts in (classic rules) or the agent's tier says so (simpler rules).
+    softBlocked: !thresholds.ignoreSoft && worstStatus === "soft" && (profile.softShiftToPeer === true || thresholds.softShift === true || forecastHit),
     forecastHit,
     elevated: worstStatus === "elevated" || worstStatus === "soft",
     status: worstStatus,
@@ -147,8 +149,20 @@ export const DEFAULT_PRIORITIES = {
   flexible: { hardPct: 80, softPct: 70, restorePct: 60 },
 };
 
-/** Thresholds for one agent's priority tier. */
-export function tierThresholds(base, tier = "standard", priorities = {}) {
+export const SWITCHING_MODES = ["classic", "simple"];
+
+/** The switching rules in use: "classic" (default) or "simple". */
+export function switchingMode(policy) {
+  return policy?.switching?.mode === "simple" ? "simple" : "classic";
+}
+
+/**
+ * Thresholds for one agent's priority tier. With the simpler rules ("simple"),
+ * the tier alone decides early moves: critical moves only when full; standard
+ * and flexible move to a same-rank peer at their soft limit or on a forecast
+ * (the per-group "soft shift" switch is not used).
+ */
+export function tierThresholds(base, tier = "standard", priorities = {}, mode = "classic") {
   const cfg = { ...DEFAULT_PRIORITIES[tier], ...(priorities?.[tier] ?? {}) };
   const t = { ...base };
   if (tier === "flexible") {
@@ -158,6 +172,7 @@ export function tierThresholds(base, tier = "standard", priorities = {}) {
   }
   if (cfg.ignoreSoft) t.ignoreSoft = true;
   if (cfg.useForecast === false) t.useForecast = false;
+  if (mode === "simple" && !t.ignoreSoft) t.softShift = true;
   return t;
 }
 
@@ -192,10 +207,11 @@ export function headroomPerHour(profile, quotas, thresholds, nowMs = Date.now())
  * usage left per hour before its reset, discounted by how many agents already
  * use that provider, and skipping providers at their share cap when possible.
  */
-export function pickBalancedPeer(candidates, profiles, { quotas, thresholds, loads, total, maxShare, nowMs }) {
+export function pickBalancedPeer(candidates, profiles, { quotas, thresholds, loads, total, maxShare, nowMs, rule = "headroom" }) {
   const cap = Math.max(1, Math.floor((maxShare ?? 1) * Math.max(1, total ?? 1)));
   const underCap = candidates.filter((i) => (loads?.get(profiles[i].adapterType) ?? 0) < cap);
   const pool = underCap.length > 0 ? underCap : candidates;
+  if (rule === "least_used") return pickLeastUsed(pool, profiles, quotas);
   let best = pool[0];
   let bestScore = -Infinity;
   for (const i of pool) {
@@ -206,6 +222,17 @@ export function pickBalancedPeer(candidates, profiles, { quotas, thresholds, loa
       bestScore = score;
     }
   }
+  return best;
+}
+
+/** Simpler rule: the peer whose subscription is least used right now (chain order breaks ties). */
+export function pickLeastUsed(candidates, profiles, quotas) {
+  const used = (i) => {
+    const pcts = (profiles[i].buckets ?? []).map((b) => quotas?.[b]?.worstUsedPct).filter((v) => typeof v === "number");
+    return pcts.length ? Math.max(...pcts) : Infinity;
+  };
+  let best = candidates[0];
+  for (const i of candidates) if (used(i) < used(best)) best = i;
   return best;
 }
 
@@ -320,13 +347,17 @@ export function selectProfileForAgent({
         ? `probe unknown (${chosenEval.bucket}); holding peak ${targetProfile.model}`
         : "peak quality active"
       : chosenRank === homeRank
-        ? `${skippedReasons.length ? skippedReasons.join("; ") + "; " : ""}peer failover within quality rank ${chosenRank} -> ${targetProfile.model}${balanced ? " (most headroom)" : ""}`
+        ? `${skippedReasons.length ? skippedReasons.join("; ") + "; " : ""}peer failover within quality rank ${chosenRank} -> ${targetProfile.model}${balanced ? (balance?.rule === "least_used" ? " (least used)" : " (most headroom)") : ""}`
         : `${skippedReasons.join("; ")} -> quality rank ${chosenRank} downgrade ${targetProfile.model}`;
 
   return {
     agentId: agentPolicy.id,
     name: agentPolicy.name,
     previousIndex: activeIdxFromConfig,
+    currentIndex: currentIdx,
+    allExhausted,
+    balanced,
+    evals,
     targetIndex,
     targetProfile,
     adapterChanged,
