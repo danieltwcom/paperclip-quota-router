@@ -112,9 +112,9 @@ The widget's **Configure** button opens a full-width **Quota Router settings** p
 
 | Section | What you can change |
 |---|---|
-| **Agents** | Role group, pin (first model), priority tier, "lock on first model" (`keepOnModel`), effort per model in the agent's chain, Gemini swarm mode and workers. Each row shows the chain it produces, and your draft's new chain in blue. Leftover per-model settings (for a model no longer in the chain) can be removed or moved to the model that replaced it. |
-| **Models** | The ranking grid: rank, status (active / on hold / retired), default effort, "only for these groups", and preference order when a provider has two models at one rank. **Add a model** from the last scan or by id. |
-| **Fallback order** | Per role group and rank, the provider order, adding or removing providers and ranks, soft shift, the group's tier. Create a group (copying another's order) or delete an unused one. |
+| **Agents** | A board with one column per role group: drag an agent to another column to change its group, and click it to edit its pin (first model), priority tier, "lock on first model" (`keepOnModel`), effort per model in the agent's chain, Gemini swarm mode and workers. The **List** view shows every agent's row at once. Each row shows the chain it produces, and your draft's new chain in blue. Leftover per-model settings (for a model no longer in the chain) can be removed or moved to the model that replaced it. |
+| **Models** | A board with one column per rank plus **On hold** and **Retired**: drag a model to change its rank or status, or drop it on another model from the same subscription to prefer it. Models found by the last scan wait in a tray; drag one onto a rank to try it. The menus under each model also set rank, status (active / on hold / retired), default effort, "only for these groups", and preference order when a provider has two models at one rank. **Add a model** from the last scan or by id. |
+| **Fallback order** | Per role group and rank, the provider order (drag to reorder, or drag to "not used" and back), with the resulting chain for one of the group's agents; adding or removing providers and ranks, soft shift, the group's tier. Create a group (copying another's order) or delete an unused one. |
 | **Guards** | Soft / hard / return-below limits and the quota-error cooldown, the flexible tier's limits, forecast, load spreading, inbox alerts, protected models and the rollout guardrails. |
 
 How saving works:
