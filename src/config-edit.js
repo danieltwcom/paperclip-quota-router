@@ -350,6 +350,7 @@ const GUARD_LABELS = {
   },
 };
 
+const OVERRIDE_LABELS = { effort: "effort", modelReasoningEffort: "effort", swarmMode: "swarm", swarmMaxWorkers: "swarm workers" };
 const show = (v) => (v === null || v === undefined || v === "" ? "none" : typeof v === "boolean" ? (v ? "on" : "off") : Array.isArray(v) ? v.join(", ") || "none" : String(v));
 const order = (ps) => (ps ?? []).map((p) => PROVIDER_LABELS[p] ?? p).join(" → ");
 
@@ -370,7 +371,7 @@ export function describeConfigChanges(a, b) {
       const x = o.overrides?.[id] ?? {};
       const y = v.overrides?.[id] ?? {};
       for (const k of new Set([...Object.keys(x), ...Object.keys(y)])) {
-        if (!sameJson(x[k], y[k])) lines.push(`${v.name}: ${id} ${k} ${show(x[k])} → ${show(y[k])}`);
+        if (!sameJson(x[k], y[k])) lines.push(`${v.name}: ${id} ${OVERRIDE_LABELS[k] ?? k} ${show(x[k] ?? "default")} → ${show(y[k] ?? "default")}`);
       }
     }
   }
