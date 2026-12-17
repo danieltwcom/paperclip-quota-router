@@ -280,3 +280,158 @@ test("describeConfigChanges lists edits in plain words", () => {
   assert.ok(lines.includes("codex_throughput rank 1: Codex → Claude → Gemini ⇒ Claude → Codex → Gemini"));
   assert.deepEqual(describeConfigChanges(before, clone(before)), []);
 });
+
+// ---------------------------------------------------------------------------
+// Dashboard actions: read, preview, apply, undo
+// ---------------------------------------------------------------------------
+
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+import { runCatalogAction } from "../src/router.js";
+
+async function sandbox(policy = fixturePolicy(), state = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "qr-config-"));
+  const paths = { policyPath: path.join(dir, "policy.json"), statePath: path.join(dir, "state.json"), logPath: path.join(dir, "router.log") };
+  fs.writeFileSync(paths.policyPath, JSON.stringify(policy, null, 2));
+  fs.writeFileSync(paths.statePath, JSON.stringify(state));
+  const smokeCalls = [];
+  const opts = (smokeOk = true) => ({
+    ...paths,
+    catalogOverrides: {
+      smoke: async ({ provider, model }) => {
+        smokeCalls.push(`${provider}:${model}`);
+        return { ok: smokeOk, at: new Date().toISOString(), detail: smokeOk ? "OK" : "exit 1" };
+      },
+    },
+  });
+  const readPolicy = () => JSON.parse(fs.readFileSync(paths.policyPath, "utf8"));
+  const readState = () => JSON.parse(fs.readFileSync(paths.statePath, "utf8"));
+  return { dir, paths, opts, smokeCalls, readPolicy, readState };
+}
+
+test("config-read returns the view, a version and each agent's chain", async () => {
+  const sb = await sandbox();
+  const { result } = await runCatalogAction("config-read", {}, sb.opts());
+  assert.equal(result.version, policyVersion(fixturePolicy()));
+  assert.equal(result.chains[A.visual][0], "gpt-6.3-astra (high)");
+  assert.equal(result.chains[A.legacy], undefined);
+  assert.deepEqual(result.options.tiers, ["critical", "standard", "flexible"]);
+  assert.equal(result.rolloutActive, false);
+});
+
+test("config-preview reports changes and affected agents without saving", async () => {
+  const sb = await sandbox();
+  const { result: read } = await runCatalogAction("config-read", {}, sb.opts());
+  agentView(read.view, A.visual).pin = null;
+  const { result } = await runCatalogAction("config-preview", { view: read.view, baseVersion: read.version }, sb.opts());
+  assert.deepEqual(result.errors, []);
+  assert.deepEqual(result.changes, ["Visual & Game Feel Consultant: pin gpt-6.3-astra → none"]);
+  assert.equal(result.affected[0].name, "Visual & Game Feel Consultant");
+  assert.equal(result.chains[A.visual][0], "claude-fable-5-2 (high)");
+  assert.deepEqual(sb.readPolicy(), fixturePolicy());
+});
+
+test("config-apply saves with a backup and a history entry; undo restores it and keeps agents added since", async () => {
+  const sb = await sandbox();
+  const { result: read } = await runCatalogAction("config-read", {}, sb.opts());
+  agentView(read.view, A.visual).pin = null;
+  agentView(read.view, A.visual).overrides = {}; // its Astra effort would be left over
+  read.view.guards.thresholds.hardPct = 90;
+  const { result } = await runCatalogAction("config-apply", { view: read.view, baseVersion: read.version }, sb.opts());
+  assert.equal(result.saved, true);
+  assert.equal(result.config.version, policyVersion(sb.readPolicy()));
+  const saved = sb.readPolicy();
+  assert.equal(saved.agents.find((a) => a.id === A.visual).pin, undefined);
+  assert.equal(saved.thresholds.hardPct, 90);
+  assert.equal(fs.readdirSync(path.join(sb.dir, "backups")).length, 1);
+  const entry = sb.readState().catalog.audit.at(-1);
+  assert.equal(entry.by, "you (dashboard)");
+  assert.equal(entry.configEdit, true);
+  assert.match(entry.summary, /Visual & Game Feel Consultant: pin gpt-6.3-astra → none \(\+2 more\)/);
+  assert.match(fs.readFileSync(sb.paths.logPath, "utf8"), /CONFIG you \(dashboard\): .*Hard limit: 93 → 90/);
+
+  // An agent is auto-added after the edit; undo must not drop it.
+  const withNew = sb.readPolicy();
+  withNew.agents.push({ id: "new-agent", name: "New Agent", roleGroup: "codex_throughput", autoAdded: "2026-12-17T00:00:00Z" });
+  fs.writeFileSync(sb.paths.policyPath, JSON.stringify(withNew, null, 2));
+
+  await runCatalogAction("undo", {}, sb.opts());
+  const undone = sb.readPolicy();
+  assert.equal(undone.agents.find((a) => a.id === A.visual).pin, "gpt-6.3-astra");
+  assert.deepEqual(undone.agents.find((a) => a.id === A.visual).overrides, { "gpt-6.3-astra": { modelReasoningEffort: "high" } });
+  assert.equal(undone.thresholds.hardPct, 93);
+  assert.ok(undone.agents.some((a) => a.id === "new-agent"));
+});
+
+test("config-apply refuses when policy.json changed since the page read it", async () => {
+  const sb = await sandbox();
+  const { result: read } = await runCatalogAction("config-read", {}, sb.opts());
+  const changed = sb.readPolicy();
+  changed.thresholds.softPct = 75;
+  fs.writeFileSync(sb.paths.policyPath, JSON.stringify(changed, null, 2));
+  agentView(read.view, A.visual).pin = null;
+  await assert.rejects(runCatalogAction("config-apply", { view: read.view, baseVersion: read.version }, sb.opts()), /changed since you opened/);
+  assert.equal(sb.readPolicy().agents.find((a) => a.id === A.visual).pin, "gpt-6.3-astra");
+});
+
+test("config-apply: errors block, warnings need a confirm", async () => {
+  const sb = await sandbox({ ...fixturePolicy(), catalog: { ...fixturePolicy().catalog, protectedModels: ["gemini-4-neon-high"] } });
+  const { result: read } = await runCatalogAction("config-read", {}, sb.opts());
+  const bad = clone(read.view);
+  agentView(bad, A.qa).roleGroup = "nope";
+  await assert.rejects(runCatalogAction("config-apply", { view: bad, baseVersion: read.version }, sb.opts()), /Not saved: .*unknown role group/);
+
+  read.view.models.find((m) => m.id === "gemini-4-neon-high").rank = 1;
+  await assert.rejects(runCatalogAction("config-apply", { view: read.view, baseVersion: read.version }, sb.opts()), /Confirm the warnings/);
+  const { result } = await runCatalogAction("config-apply", { view: read.view, baseVersion: read.version, confirmWarnings: true }, sb.opts());
+  assert.equal(result.saved, true);
+  assert.equal(sb.readPolicy().models.find((m) => m.id === "gemini-4-neon-high").rank, 1);
+});
+
+test("config-apply smoke-tests a model before it goes active, and saves nothing if it fails", async () => {
+  const sb = await sandbox();
+  const { result: read } = await runCatalogAction("config-read", {}, sb.opts());
+  read.view.models.unshift({ id: "gpt-6.4-astra", provider: "codex", rank: 1, status: "active" });
+  const { result: preview } = await runCatalogAction("config-preview", { view: read.view, baseVersion: read.version }, sb.opts());
+  assert.deepEqual(preview.needsSmoke, ["codex:gpt-6.4-astra"]);
+
+  await assert.rejects(runCatalogAction("config-apply", { view: read.view, baseVersion: read.version }, sb.opts(false)), /failed its smoke test/);
+  assert.equal(sb.readPolicy().models.some((m) => m.id === "gpt-6.4-astra"), false);
+
+  const { result } = await runCatalogAction("config-apply", { view: read.view, baseVersion: read.version }, sb.opts(true));
+  assert.equal(result.saved, true);
+  assert.deepEqual(sb.smokeCalls, ["codex:gpt-6.4-astra", "codex:gpt-6.4-astra"]);
+  assert.equal(sb.readState().catalog.smoke["codex:gpt-6.4-astra"].ok, true);
+});
+
+test("config-apply: table edits wait for a running rollout; careful mode starts a canary rollout", async () => {
+  const sb = await sandbox();
+  const { result: read } = await runCatalogAction("config-read", {}, sb.opts());
+  read.view.roleGroups.codex_throughput.ranks["1"] = ["claude", "codex", "gemini"];
+  const { result } = await runCatalogAction("config-apply", { view: read.view, baseVersion: read.version, careful: true }, sb.opts());
+  assert.equal(result.rollout, true);
+  const rollout = sb.readState().catalog.rollout;
+  assert.equal(rollout.phase, "canary");
+  assert.deepEqual(rollout.affected.map((a) => a.name), ["QA Engineer"]);
+
+  const { result: again } = await runCatalogAction("config-read", {}, sb.opts());
+  assert.equal(again.rolloutActive, true);
+  again.view.roleGroups.codex_throughput.ranks["2"] = ["claude", "codex", "gemini"];
+  await assert.rejects(runCatalogAction("config-apply", { view: again.view, baseVersion: again.version }, sb.opts()), /still rolling out/);
+
+  // Agent-level edits are still allowed during a rollout.
+  const { result: third } = await runCatalogAction("config-read", {}, sb.opts());
+  agentView(third.view, A.ceo).priority = "critical";
+  const { result: ok } = await runCatalogAction("config-apply", { view: third.view, baseVersion: third.version }, sb.opts());
+  assert.equal(ok.saved, true);
+});
+
+test("config-apply with no changes saves nothing", async () => {
+  const sb = await sandbox();
+  const { result: read } = await runCatalogAction("config-read", {}, sb.opts());
+  const { result } = await runCatalogAction("config-apply", { view: read.view, baseVersion: read.version }, sb.opts());
+  assert.equal(result.saved, false);
+  assert.equal(fs.existsSync(path.join(sb.dir, "backups")), false);
+});

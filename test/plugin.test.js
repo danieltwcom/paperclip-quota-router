@@ -203,3 +203,36 @@ test("plugin UI bundle preserves unminified bare ESM imports and exports QuotaRo
   assert.equal(uiSource.includes(' from "@paperclipai/plugin-sdk/ui"'), true);
   assert.match(uiSource, /export\s+function\s+QuotaRouterDashboardWidget\s*\(/);
 });
+
+test("plugin worker serves the settings page: config data, preview and apply (apply schedules a reconcile)", async () => {
+  const calls = [];
+  const plugin = createQuotaRouterPlugin({
+    defaultPolicyPath: "/mock/policy.json",
+    acquireLock: async () => ({ ok: true }),
+    releaseLock: async () => {},
+    codeChanged: () => false,
+    loadPolicy: async () => examplePolicy,
+    loadState: async () => ({ quotas: {}, history: [] }),
+    fetchAgents: async () => [],
+    runReconcileOnce: async () => ({ policy: examplePolicy, quotas: {}, decisions: [] }),
+    runCatalogAction: async (kind, params, opts) => {
+      calls.push({ kind, params, policyPath: opts.policyPath });
+      if (kind === "config-apply") return { result: { saved: true, summary: "x" } };
+      return { result: { kind } };
+    },
+    appendLog: async () => {},
+  });
+  const harness = createTestHarness({ manifest });
+  await plugin.definition.setup(harness.ctx);
+  try {
+    assert.deepEqual(await harness.getData("config", {}), { kind: "config-read" });
+    assert.deepEqual(await harness.performAction("config", { kind: "preview", view: { a: 1 }, baseVersion: "v1" }), { kind: "config-preview" });
+    assert.deepEqual(await harness.performAction("config", { kind: "apply", view: { a: 1 }, baseVersion: "v1", confirmWarnings: true }), { saved: true, summary: "x" });
+    await assert.rejects(harness.performAction("config", { kind: "delete" }), /Unknown config action/);
+    assert.deepEqual(calls.map((c) => c.kind), ["config-read", "config-preview", "config-apply"]);
+    assert.deepEqual(calls[2].params, { view: { a: 1 }, baseVersion: "v1", confirmWarnings: true });
+    assert.equal(calls[0].policyPath, "/mock/policy.json");
+  } finally {
+    await plugin.definition.onShutdown();
+  }
+});

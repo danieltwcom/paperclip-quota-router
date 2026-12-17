@@ -33,6 +33,7 @@ import {
   validateModelTable,
 } from "./catalog.js";
 import { mergeModelLists, readProviderModelLists } from "./provider-sources.js";
+import { applyConfig } from "./config-edit.js";
 
 /** Bumped when discovery gains a source; the first scan after a bump only records a baseline. */
 export const DISCOVERY_SOURCES_VERSION = 2;
@@ -992,7 +993,10 @@ export function rejectSuggestion({ catalog, id, nowMs = Date.now() }) {
 export async function undoLastChange({ policy, policyPath, catalog, nowMs = Date.now(), save = savePolicy }) {
   const last = [...catalog.audit].reverse().find((e) => e.kind === "apply" && !e.undoneAt);
   if (!last) throw new Error("Nothing to undo");
-  const nextPolicy = { ...policy, models: last.before.models, roleGroups: last.before.roleGroups };
+  // A settings-page edit stores the editable view; restoring it leaves agents added since alone.
+  const nextPolicy = last.configEdit
+    ? applyConfig(policy, last.before)
+    : { ...policy, models: last.before.models, roleGroups: last.before.roleGroups };
   await save(nextPolicy, policyPath);
   const audit = catalog.audit.map((e) => (e.id === last.id ? { ...e, undoneAt: iso(nowMs) } : e));
   return {

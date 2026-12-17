@@ -21,7 +21,7 @@
 ## Review Focus
 
 1. Policy changed on disk between read and apply (AI suggestion approved, hand edit) → apply refuses with "policy.json changed since you opened it; reload". Test in Task 1.
-2. Pending AI suggestions after a manual table edit → marked `stale`, never applied (approving one would overwrite the edit with its old `after` table). Test in Task 2.
+2. Pending AI suggestions after a manual table edit → already safe: `approveSuggestion` re-applies the suggestion's change list to the current table, so it can't overwrite the edit. No new code.
 3. Undo of a config edit when agents were auto-added afterwards → those agents stay. Test in Task 2.
 4. Agent with legacy `explicitProfiles` / no `roleGroup` → shown read-only, left untouched by apply. Test in Task 1.
 5. Unknown top-level and per-agent keys (`skipTimerWhenNoActionableWork`, `autoAdded`, swarm keys) survive a round trip. Test in Task 1.
@@ -45,11 +45,11 @@ Tests: round trip is identity (`applyConfig(p, editableConfig(p))` deep-equals `
 
 ### Task 2: worker actions + Undo
 
-**Files:** Modify `src/router.js` (`runCatalogAction`), `src/catalog-cycle.js` (`undoLastChange`), `plugin/worker.js` (data `config`, reconcile after `config-apply`); Test `test/config-edit.test.js`
+**Files:** Create `src/config-actions.js`; Modify `src/router.js` (`runCatalogAction`), `src/catalog-cycle.js` (`undoLastChange`), `plugin/worker.js` (data `config`, action `config` with `kind: read|preview|apply`, reconcile after a saved apply); Test `test/config-edit.test.js`
 
 - `config-read` → `{ view, version, options: { models, providers, efforts, roleGroups, tiers }, rolloutActive }`
 - `config-preview {view, baseVersion}` → `{ errors, warnings, changes, affected, stale: boolean }`
-- `config-apply {view, baseVersion, confirmWarnings, careful}` → saves, audit `{kind:"apply", configEdit:true, by:"you (dashboard)", before: oldView, after: newView}`, marks pending suggestions `stale` when models/roleGroups changed, starts a canary rollout when `careful` and the table changed; table edits refused while a rollout runs.
+- `config-apply {view, baseVersion, confirmWarnings, careful}` → saves, audit `{kind:"apply", configEdit:true, by:"you (dashboard)", before: oldView, after: newView}` and starts a canary rollout when `careful` and the table changed; table edits refused while a rollout runs.
 - `undoLastChange`: entries with `configEdit` restore via `applyConfig(current, before)`; agents not in `before` stay.
 
 ### Task 3: settings page — shell, Agents, Guards
