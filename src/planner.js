@@ -1,3 +1,74 @@
+import os from "node:os";
+import path from "node:path";
+
+/**
+ * Windows system variables that shell commands run by Codex need.
+ *
+ * Paperclip's codex_local adapter launches Codex with
+ * `shell_environment_policy.include_only=[...]`, built from a POSIX-style list
+ * (PATH, HOME, TEMP, ...) plus the keys of adapterConfig.env. On Windows that
+ * drops SystemRoot, windir, USERPROFILE, APPDATA and friends from every command
+ * Codex runs, and Windows PowerShell 5.1 then fails to start with
+ * "Loading managed Windows PowerShell failed with error 8009001d".
+ * Putting them in adapterConfig.env adds them to that allowlist.
+ *
+ * PSModulePath is left out on purpose: a value inherited from PowerShell 7 breaks
+ * Windows PowerShell 5.1's module loading, and 5.1 builds its own when it is absent.
+ */
+export const WINDOWS_SHELL_ENV_KEYS = [
+  "SystemRoot", "windir", "SystemDrive", "ComSpec", "PATHEXT",
+  "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA",
+  "ProgramData", "ALLUSERSPROFILE", "PUBLIC",
+  "ProgramFiles", "ProgramW6432", "CommonProgramFiles", "CommonProgramW6432",
+  "USERNAME", "USERDOMAIN", "COMPUTERNAME", "OS",
+  "PROCESSOR_ARCHITECTURE", "NUMBER_OF_PROCESSORS",
+];
+
+function envLookup(sourceEnv, key) {
+  if (typeof sourceEnv[key] === "string" && sourceEnv[key]) return sourceEnv[key];
+  const lower = key.toLowerCase();
+  for (const [k, v] of Object.entries(sourceEnv)) {
+    if (k.toLowerCase() === lower && typeof v === "string" && v) return v;
+  }
+  return null;
+}
+
+/** The Windows env block for a codex_local agent; empty on other platforms. */
+export function windowsShellEnv(sourceEnv = process.env, platform = process.platform, homeDir = os.homedir()) {
+  if (platform !== "win32") return {};
+  const out = {};
+  for (const key of WINDOWS_SHELL_ENV_KEYS) {
+    const value = envLookup(sourceEnv, key);
+    if (value) out[key] = value;
+  }
+  // The few PowerShell, Python, Blender and Godot cannot do without, even when
+  // this process was started with a thin environment.
+  const systemRoot = out.SystemRoot ?? out.windir ?? "C:\\WINDOWS";
+  out.SystemRoot ??= systemRoot;
+  out.windir ??= systemRoot;
+  out.SystemDrive ??= systemRoot.slice(0, 2);
+  out.ComSpec ??= path.win32.join(systemRoot, "system32", "cmd.exe");
+  out.PATHEXT ??= ".COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC";
+  if (homeDir) {
+    out.USERPROFILE ??= homeDir;
+    out.APPDATA ??= path.win32.join(homeDir, "AppData", "Roaming");
+    out.LOCALAPPDATA ??= path.win32.join(homeDir, "AppData", "Local");
+  }
+  out.ProgramData ??= `${out.SystemDrive}\\ProgramData`;
+  out.ProgramFiles ??= `${out.SystemDrive}\\Program Files`;
+  return out;
+}
+
+function codexEnvNeedsUpdate(cfgEnv, wanted) {
+  const env = cfgEnv && typeof cfgEnv === "object" ? cfgEnv : {};
+  for (const [key, value] of Object.entries(wanted)) {
+    const have = env[key];
+    const haveValue = typeof have === "string" ? have : (have && typeof have === "object" ? have.value : undefined);
+    if (haveValue !== value) return true;
+  }
+  return false;
+}
+
 const CLAUDE_CLI_MODELS = new Set([
   "claude-fable-5-2",
   "claude-mythos-5",
@@ -117,6 +188,7 @@ export function needsConfigHygiene(agent, profile, commands, cwd) {
   if (!profileMatchesAgent(agent, profile)) return true;
 
   if (profile.adapterType === "codex_local" && cfg.command !== commands.codex) return true;
+  if (profile.adapterType === "codex_local" && codexEnvNeedsUpdate(cfg.env, windowsShellEnv())) return true;
   if (profile.adapterType === "claude_local" && cfg.command !== commands.claude) return true;
   if (profile.adapterType === "agy_local") {
     if ((cfg.modelProvider ?? "") !== "") return true;
@@ -397,6 +469,7 @@ export function buildCleanAdapterConfig({ currentConfig = {}, profile, commands,
   if (profile.adapterType === "codex_local") {
     return {
       ...base,
+      env: windowsShellEnv(),
       command: commands.codex,
       engine: "cli",
       model: profile.model,
