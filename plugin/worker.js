@@ -480,6 +480,23 @@ export function createQuotaRouterPlugin(deps = {}) {
         return { snapshot, result: out?.result ?? null };
       });
 
+      // Settings page: read the editable config, preview a draft, apply it.
+      ctx.data.register("config", async () => {
+        const out = await api.runCatalogAction("config-read", {}, { policyPath: resolvePolicyPath() });
+        return out?.result ?? null;
+      });
+
+      ctx.actions.register("config", async (params) => {
+        const { kind, ...rest } = params ?? {};
+        if (!["read", "preview", "apply"].includes(kind)) throw new Error(`Unknown config action "${kind}"`);
+        const out = await api.runCatalogAction(`config-${kind}`, rest, { policyPath: resolvePolicyPath() });
+        if (kind === "apply" && out?.result?.saved) {
+          cachedInspect = null;
+          scheduleDebouncedReconcile("config:apply", 500);
+        }
+        return out?.result ?? null;
+      });
+
       ctx.actions.register("reconcile", async () => {
         await runSerializedReconcile("manual");
         const snapshot = await getSnapshot({ fresh: false });

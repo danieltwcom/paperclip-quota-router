@@ -8,6 +8,7 @@ import { signInExpiryWarning } from "./claude-gate.js";
 import { collectQuotaSnapshotWithState } from "./probes.js";
 import { catalogSettings, expandPolicy, isCatalogPolicy } from "./catalog.js";
 import { attachForecasts, forecastSettings, recordUsageSamples, sparkline } from "./forecast.js";
+import { applyConfigEdit, previewConfig, readConfig } from "./config-actions.js";
 import {
   acceptEnrolled,
   analyzeOnce,
@@ -635,6 +636,7 @@ export function buildDashboardSnapshot({
 /**
  * Run one dashboard action against the models table under the router lock.
  * kind: approve | reject | undo | rollback | promote | settings | accept-agent | analyze | scan | estimate
+ *       | config-read | config-preview | config-apply (settings page)
  */
 export function runCatalogAction(kind, params = {}, {
   policyPath = DEFAULT_POLICY_PATH,
@@ -746,6 +748,28 @@ export function runCatalogAction(kind, params = {}, {
         if (res.error) await deps.log(`CATALOG AI analysis failed: ${res.error}`);
         else await deps.log(`CATALOG AI analysis (manual): ${res.suggestion ? res.suggestion.summary : `no changes suggested${res.run?.summary ? ` (${res.run.summary})` : ""}`}`);
         result = { suggestion: res.suggestion, error: res.error, tokens: res.run?.tokens ?? null, run: res.run ?? null };
+        break;
+      }
+      case "config-read":
+        result = readConfig({ policy, catalog });
+        break;
+      case "config-preview":
+        result = previewConfig({ policy, catalog, view: params.view, baseVersion: params.baseVersion ?? null });
+        break;
+      case "config-apply": {
+        const res = await applyConfigEdit({
+          policy,
+          policyPath,
+          catalog,
+          view: params.view,
+          baseVersion: params.baseVersion ?? null,
+          confirmWarnings: params.confirmWarnings === true,
+          careful: params.careful === true,
+          deps,
+        });
+        nextPolicy = res.policy;
+        catalog = res.catalog;
+        result = { ...res.result, config: readConfig({ policy: nextPolicy, catalog }) };
         break;
       }
       default:
