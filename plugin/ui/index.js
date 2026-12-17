@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { useHostNavigation, usePluginAction, usePluginData, usePluginToast } from "@paperclipai/plugin-sdk/ui";
+import { useHostLocation, useHostNavigation, usePluginAction, usePluginData, usePluginToast } from "@paperclipai/plugin-sdk/ui";
 
 const h = React.createElement;
 
@@ -1196,7 +1196,7 @@ export function QuotaRouterDashboardWidget({ context }) {
       h(
         "div",
         { style: { display: "flex", alignItems: "center", gap: "6px", flexWrap: "wrap" } },
-        h(ConfigureLink, null),
+        h(ConfigureLink, { companyPrefix: context?.companyPrefix ?? fetchedSnapshot?.companyPrefix ?? snapshot?.companyPrefix ?? null }),
         h(Button, { disabled: isBusy, onClick: handleRefresh, title: "Re-read usage (Claude uses its cached reading)" }, busyAction === "refresh" ? "Refreshing…" : "Refresh"),
         h(Button, { disabled: isBusy, onClick: handleDryRun, title: "Show what a reconcile would change" }, busyAction === "dry-run" ? "Checking…" : "Dry run"),
         h(Button, { variant: "primary", disabled: isBusy, onClick: handleReconcile, title: "Apply routing now" }, busyAction === "reconcile" ? "Running…" : "Reconcile"),
@@ -1428,19 +1428,33 @@ const SWARM_MODES = ["off", "on_demand"];
 const cloneJson = (x) => JSON.parse(JSON.stringify(x));
 const sameJson = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
+/**
+ * The settings page lives at /<company prefix>/quota-router. The dashboard
+ * widget's host context has no company prefix (so the host can't add it), so
+ * use the one the worker looked up, else the first segment of the current URL.
+ */
+export function settingsHref(companyPrefix, pathname = "") {
+  const fromUrl = /^\/([^/?#]+)\/dashboard(?:[/?#]|$)/.exec(pathname ?? "")?.[1] ?? null;
+  const prefix = (companyPrefix || fromUrl || "").trim();
+  return prefix ? `/${encodeURIComponent(prefix.toUpperCase())}${SETTINGS_ROUTE}` : null;
+}
+
 /** "Configure" button on the widget: opens the settings page. */
-function ConfigureLink() {
+function ConfigureLink({ companyPrefix }) {
   let nav = null;
+  let location = null;
   try {
     nav = useHostNavigation();
+    location = useHostLocation();
   } catch {
     nav = null;
   }
-  if (!nav?.linkProps) return null;
+  const href = settingsHref(companyPrefix, location?.pathname ?? (typeof window !== "undefined" ? window.location?.pathname : ""));
+  if (!nav?.linkProps || !href) return null;
   return h(
     "a",
     {
-      ...nav.linkProps(SETTINGS_ROUTE),
+      ...nav.linkProps(href),
       title: "Edit models, fallback order, agents and limits",
       style: {
         padding: "4px 10px",
