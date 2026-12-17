@@ -1,5 +1,5 @@
-import React, { useCallback, useEffect, useState } from "react";
-import { usePluginAction, usePluginData, usePluginToast } from "@paperclipai/plugin-sdk/ui";
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import { useHostNavigation, usePluginAction, usePluginData, usePluginToast } from "@paperclipai/plugin-sdk/ui";
 
 const h = React.createElement;
 
@@ -1111,6 +1111,7 @@ export function QuotaRouterDashboardWidget({ context }) {
       h(
         "div",
         { style: { display: "flex", alignItems: "center", gap: "6px", flexWrap: "wrap" } },
+        h(ConfigureLink, null),
         h(Button, { disabled: isBusy, onClick: handleRefresh, title: "Re-read usage (Claude uses its cached reading)" }, busyAction === "refresh" ? "Refreshing…" : "Refresh"),
         h(Button, { disabled: isBusy, onClick: handleDryRun, title: "Show what a reconcile would change" }, busyAction === "dry-run" ? "Checking…" : "Dry run"),
         h(Button, { variant: "primary", disabled: isBusy, onClick: handleReconcile, title: "Apply routing now" }, busyAction === "reconcile" ? "Running…" : "Reconcile"),
@@ -1325,5 +1326,582 @@ export function QuotaRouterDashboardWidget({ context }) {
               ),
             ),
       ),
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Settings page (/:company/quota-router): edit policy.json visually.
+// Changes collect in a draft; the worker checks it (preview) and saves it (apply)
+// with a backup, a history entry and Undo.
+// ---------------------------------------------------------------------------
+
+const SETTINGS_ROUTE = "/quota-router";
+const TIER_LABELS = { critical: "Critical", standard: "Standard", flexible: "Flexible" };
+const EFFORT_KEYS = { claude: "effort", codex: "modelReasoningEffort" };
+const SWARM_MODES = ["off", "on_demand"];
+
+const cloneJson = (x) => JSON.parse(JSON.stringify(x));
+const sameJson = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+
+/** "Configure" button on the widget: opens the settings page. */
+function ConfigureLink() {
+  let nav = null;
+  try {
+    nav = useHostNavigation();
+  } catch {
+    nav = null;
+  }
+  if (!nav?.linkProps) return null;
+  return h(
+    "a",
+    {
+      ...nav.linkProps(SETTINGS_ROUTE),
+      title: "Edit models, fallback order, agents and limits",
+      style: {
+        padding: "4px 10px",
+        fontSize: "12px",
+        fontWeight: 500,
+        borderRadius: "6px",
+        border: `1px solid ${BORDER}`,
+        color: "var(--foreground, inherit)",
+        textDecoration: "none",
+        lineHeight: 1.4,
+        whiteSpace: "nowrap",
+      },
+    },
+    "Configure",
+  );
+}
+
+const inputStyle = {
+  fontSize: "12px",
+  padding: "3px 6px",
+  borderRadius: "6px",
+  border: `1px solid ${BORDER}`,
+  backgroundColor: "transparent",
+  color: "var(--foreground, inherit)",
+};
+
+function NumberField({ value, onChange, step = 1, min, max, width = "64px", disabled, title }) {
+  const [text, setText] = useState(value === undefined || value === null ? "" : String(value));
+  useEffect(() => {
+    setText(value === undefined || value === null ? "" : String(value));
+  }, [value]);
+  return h("input", {
+    type: "number",
+    value: text,
+    step,
+    min,
+    max,
+    disabled,
+    title,
+    onChange: (e) => {
+      setText(e.target.value);
+      const n = Number(e.target.value);
+      if (e.target.value !== "" && Number.isFinite(n)) onChange(n);
+    },
+    style: { ...inputStyle, width },
+  });
+}
+
+function Toggle({ checked, onChange, label, disabled, title }) {
+  return h(
+    "label",
+    { title, style: { display: "inline-flex", alignItems: "center", gap: "5px", fontSize: "12px", cursor: disabled ? "default" : "pointer" } },
+    h("input", { type: "checkbox", checked: Boolean(checked), disabled, onChange: (e) => onChange(e.target.checked) }),
+    label,
+  );
+}
+
+function Field({ label, hint, children }) {
+  return h(
+    "label",
+    { style: { display: "grid", gap: "2px", fontSize: "12px", minWidth: 0 } },
+    h("span", { style: { color: MUTED, fontSize: "11px" } }, label),
+    children,
+    hint ? h("span", { style: { color: MUTED, fontSize: "10px" } }, hint) : null,
+  );
+}
+
+function ChainLine({ labels, before }) {
+  if (!labels) return h(Muted, { style: { color: TONES.error.fg } }, "No chain: fix the problems below");
+  const changed = before && !sameJson(before, labels);
+  return h(
+    "div",
+    { style: { display: "grid", gap: "1px" } },
+    h(
+      "div",
+      { style: { fontFamily: MONO, fontSize: "11px", color: changed ? TONES.info.fg : MUTED, overflowWrap: "anywhere" } },
+      `${changed ? "new: " : ""}${labels.join(" → ")}`,
+    ),
+    changed && h("div", { style: { fontFamily: MONO, fontSize: "11px", color: MUTED, textDecoration: "line-through", overflowWrap: "anywhere" } }, before.join(" → ")),
+  );
+}
+
+// ---- Agents ---------------------------------------------------------------
+
+function modelProvider(draft, modelId) {
+  return draft.models.find((m) => m.id === modelId)?.provider ?? null;
+}
+
+function chainModelIds(labels) {
+  return (labels ?? []).map((l) => l.replace(/ \(.*\)$/, ""));
+}
+
+function AgentConfigRow({ agent, draft, options, chain, baseChain, update }) {
+  const groups = Object.keys(draft.roleGroups);
+  const activeModels = draft.models.filter((m) => m.status === "active");
+  const ids = chainModelIds(chain ?? baseChain);
+  const leftovers = Object.keys(agent.overrides ?? {}).filter((id) => !ids.includes(id));
+
+  const setOverride = (modelId, key, value) =>
+    update((a) => {
+      const o = { ...(a.overrides?.[modelId] ?? {}) };
+      if (value === "" || value === null || value === undefined) delete o[key];
+      else o[key] = value;
+      const overrides = { ...(a.overrides ?? {}) };
+      if (Object.keys(o).length) overrides[modelId] = o;
+      else delete overrides[modelId];
+      return { ...a, overrides };
+    });
+
+  const perModel = ids
+    .map((modelId) => {
+      const provider = modelProvider(draft, modelId);
+      const o = agent.overrides?.[modelId] ?? {};
+      const row = draft.models.find((m) => m.id === modelId);
+      if (EFFORT_KEYS[provider]) {
+        const key = EFFORT_KEYS[provider];
+        const allowed = options.efforts?.[provider] ?? [];
+        const current = o[key] ?? "";
+        const opts = [["", `default (${row?.effort ?? "high"})`], ...allowed.map((e) => [e, e])];
+        if (current && !allowed.includes(current)) opts.push([current, current]);
+        return h(
+          "span",
+          { key: modelId, style: { display: "inline-flex", alignItems: "center", gap: "4px" } },
+          h(Mono, null, modelId),
+          h(Select, { value: current, onChange: (v) => setOverride(modelId, key, v), options: opts }),
+        );
+      }
+      if (provider === "gemini" && (o.swarmMode !== undefined || o.swarmMaxWorkers !== undefined)) {
+        const modes = SWARM_MODES.includes(o.swarmMode ?? "off") ? SWARM_MODES : [...SWARM_MODES, o.swarmMode];
+        return h(
+          "span",
+          { key: modelId, style: { display: "inline-flex", alignItems: "center", gap: "4px" } },
+          h(Mono, null, modelId),
+          h(Select, { value: o.swarmMode ?? "off", onChange: (v) => setOverride(modelId, "swarmMode", v), options: modes.map((m) => [m, `swarm ${m.replace("_", " ")}`]) }),
+          h(NumberField, { value: o.swarmMaxWorkers ?? null, min: 1, max: 16, width: "48px", title: "Swarm max workers", onChange: (n) => setOverride(modelId, "swarmMaxWorkers", n) }),
+        );
+      }
+      return null;
+    })
+    .filter(Boolean);
+
+  return h(
+    "div",
+    { style: { display: "grid", gap: "4px", padding: "8px 0", borderBottom: `1px solid ${BORDER}` } },
+    h(
+      "div",
+      { style: { display: "flex", flexWrap: "wrap", alignItems: "center", gap: "8px", fontSize: "12px" } },
+      h("strong", { style: { minWidth: "200px", flex: "1 1 200px" } }, agent.name),
+      !agent.editable && h(Badge, { tone: "muted", title: "Has a hand-written profile list in policy.json; edit it there" }, "read-only"),
+      agent.editable &&
+        h(
+          React.Fragment,
+          null,
+          h(Field, { label: "Group" }, h(Select, { value: agent.roleGroup ?? "", onChange: (v) => update((a) => ({ ...a, roleGroup: v })), options: groups.map((g) => [g, g]) })),
+          h(
+            Field,
+            { label: "Pin (first model)" },
+            h(Select, {
+              value: agent.pin ?? "",
+              onChange: (v) => update((a) => ({ ...a, pin: v || null })),
+              options: [["", "none (group order)"], ...activeModels.map((m) => [m.id, `${m.id} · ${PROVIDER_LABELS[m.provider] ?? m.provider}`]), ...(agent.pin && !activeModels.some((m) => m.id === agent.pin) ? [[agent.pin, `${agent.pin} (not active)`]] : [])],
+            }),
+          ),
+          h(Field, { label: "Tier" }, h(Select, { value: agent.priority, onChange: (v) => update((a) => ({ ...a, priority: v })), options: (options.tiers ?? ["critical", "standard", "flexible"]).map((t) => [t, TIER_LABELS[t] ?? t]) })),
+          h(Field, { label: "Lock" }, h(Toggle, { checked: agent.locked, label: "keep on first model", title: "AI suggestions can never move this agent off its first model (usage-limit failover still works)", onChange: (v) => update((a) => ({ ...a, locked: v })) })),
+        ),
+    ),
+    agent.editable && perModel.length > 0 && h("div", { style: { display: "flex", flexWrap: "wrap", gap: "10px", fontSize: "12px" } }, h("span", { style: { color: MUTED, fontSize: "11px" } }, "Effort:"), ...perModel),
+    agent.editable &&
+      leftovers.length > 0 &&
+      h(
+        "div",
+        { style: { display: "flex", flexWrap: "wrap", alignItems: "center", gap: "6px" } },
+        h(Muted, { style: { color: TONES.warn.fg } }, `Leftover settings for ${leftovers.join(", ")} (not in its chain, so they do nothing)`),
+        h(
+          Button,
+          {
+            onClick: () =>
+              update((a) => {
+                const overrides = { ...(a.overrides ?? {}) };
+                for (const id of leftovers) delete overrides[id];
+                return { ...a, overrides };
+              }),
+          },
+          "Remove",
+        ),
+      ),
+    agent.editable && h(ChainLine, { labels: chain, before: baseChain }),
+  );
+}
+
+function AgentsSection({ draft, setDraft, options, chains, baseChains }) {
+  const [filter, setFilter] = useState("");
+  const f = filter.trim().toLowerCase();
+  const agents = draft.agents.filter((a) => !f || a.name.toLowerCase().includes(f) || (a.roleGroup ?? "").includes(f));
+  const updateAgent = (id) => (fn) => setDraft((d) => ({ ...d, agents: d.agents.map((a) => (a.id === id ? fn(a) : a)) }));
+  return h(
+    Panel,
+    null,
+    h(
+      SectionTitle,
+      { right: h("input", { placeholder: "Filter by name or group", value: filter, onChange: (e) => setFilter(e.target.value), style: { ...inputStyle, width: "200px" } }) },
+      `Agents (${draft.agents.length})`,
+    ),
+    h(Muted, null, "Each agent's chain is its order of models: it starts on the first and moves right when a subscription runs low. Blue lines show the chain your draft would give."),
+    agents.map((a) => h(AgentConfigRow, { key: a.id, agent: a, draft, options, chain: chains && Object.hasOwn(chains, a.id) ? chains[a.id] : (baseChains?.[a.id] ?? null), baseChain: baseChains?.[a.id] ?? null, update: updateAgent(a.id) })),
+  );
+}
+
+// ---- Guards ---------------------------------------------------------------
+
+function GuardsSection({ draft, setDraft }) {
+  const g = draft.guards;
+  const set = (section, key) => (v) => setDraft((d) => ({ ...d, guards: { ...d.guards, [section]: { ...d.guards[section], [key]: v } } }));
+  const grid = { display: "flex", flexWrap: "wrap", gap: "12px", alignItems: "end" };
+  const toggleProtected = (id, on) =>
+    setDraft((d) => {
+      const list = d.guards.protectedModels.filter((x) => x !== id);
+      return { ...d, guards: { ...d.guards, protectedModels: on ? [...list, id] : list } };
+    });
+  return h(
+    "div",
+    { style: { display: "grid", gap: "10px" } },
+    h(
+      Panel,
+      null,
+      h(SectionTitle, null, "Usage limits"),
+      h(
+        "div",
+        { style: grid },
+        h(Field, { label: "Soft limit %", hint: "high-volume roles shift to a peer" }, h(NumberField, { value: g.thresholds.softPct, min: 1, max: 100, onChange: set("thresholds", "softPct") })),
+        h(Field, { label: "Hard limit %", hint: "agents leave the subscription" }, h(NumberField, { value: g.thresholds.hardPct, min: 1, max: 100, onChange: set("thresholds", "hardPct") })),
+        h(Field, { label: "Return below %", hint: "agents go back home" }, h(NumberField, { value: g.thresholds.restorePct, min: 1, max: 100, onChange: set("thresholds", "restorePct") })),
+        h(Field, { label: "Quota-error cooldown (min)" }, h(NumberField, { value: g.thresholds.reactiveCooldownMin, min: 1, max: 1440, onChange: set("thresholds", "reactiveCooldownMin") })),
+      ),
+      h(SectionTitle, null, "Flexible tier"),
+      h(
+        "div",
+        { style: grid },
+        h(Field, { label: "Soft %" }, h(NumberField, { value: g.flexible.softPct, min: 1, max: 100, onChange: set("flexible", "softPct") })),
+        h(Field, { label: "Hard %" }, h(NumberField, { value: g.flexible.hardPct, min: 1, max: 100, onChange: set("flexible", "hardPct") })),
+        h(Field, { label: "Return below %" }, h(NumberField, { value: g.flexible.restorePct, min: 1, max: 100, onChange: set("flexible", "restorePct") })),
+      ),
+      h(Muted, null, "Flexible agents give way earlier so critical agents keep their best models."),
+    ),
+    h(
+      Panel,
+      null,
+      h(SectionTitle, null, "Forecast, load spreading and alerts"),
+      h(
+        "div",
+        { style: grid },
+        h(Toggle, { checked: g.forecast.enabled, label: "Forecast usage", onChange: set("forecast", "enabled") }),
+        h(Field, { label: "Act when the limit is within (h)" }, h(NumberField, { value: g.forecast.leadHours, step: 0.5, min: 0.5, max: 48, disabled: !g.forecast.enabled, onChange: set("forecast", "leadHours") })),
+        h(Field, { label: "Burn rate over the last (h)" }, h(NumberField, { value: g.forecast.windowHours, step: 0.5, min: 0.5, max: 48, disabled: !g.forecast.enabled, onChange: set("forecast", "windowHours") })),
+      ),
+      h(
+        "div",
+        { style: grid },
+        h(Toggle, { checked: g.balance.enabled, label: "Spread load across subscriptions", onChange: set("balance", "enabled") }),
+        h(Field, { label: "Max share per subscription", hint: "0.6 = 60% of agents" }, h(NumberField, { value: g.balance.maxShare, step: 0.05, min: 0.05, max: 1, disabled: !g.balance.enabled, onChange: set("balance", "maxShare") })),
+        h(Toggle, { checked: g.alerts.enabled, label: "Inbox alerts", onChange: set("alerts", "enabled") }),
+      ),
+    ),
+    h(
+      Panel,
+      null,
+      h(SectionTitle, null, "AI suggestion guardrails"),
+      h(Muted, null, "Protected models can't be retired, held or re-ranked by AI suggestions. Your own edits here only get a warning."),
+      h(
+        "div",
+        { style: { display: "flex", flexWrap: "wrap", gap: "10px" } },
+        draft.models.map((m) => h(Toggle, { key: `${m.provider}:${m.id}`, checked: g.protectedModels.includes(m.id), label: h(Mono, null, m.id), onChange: (v) => toggleProtected(m.id, v) })),
+      ),
+      h(
+        "div",
+        { style: grid },
+        h(Field, { label: "Canary runs" }, h(NumberField, { value: g.rollout.canaryRuns, min: 1, onChange: set("rollout", "canaryRuns") })),
+        h(Field, { label: "Canary max hours" }, h(NumberField, { value: g.rollout.canaryMaxHours, min: 1, onChange: set("rollout", "canaryMaxHours") })),
+        h(Field, { label: "Switches per check" }, h(NumberField, { value: g.rollout.maxSwitchesPerCheck, min: 1, onChange: set("rollout", "maxSwitchesPerCheck") })),
+        h(Field, { label: "Roll back after failures" }, h(NumberField, { value: g.rollout.rollbackFailures, min: 1, onChange: set("rollout", "rollbackFailures") })),
+        h(Field, { label: "…in the last N runs" }, h(NumberField, { value: g.rollout.rollbackWindow, min: 1, onChange: set("rollout", "rollbackWindow") })),
+      ),
+    ),
+  );
+}
+
+// ---- Change bar and preview ----------------------------------------------
+
+function PreviewPanel({ preview, confirm, setConfirm, careful, setCareful }) {
+  if (!preview) return h(Muted, null, "Checking…");
+  return h(
+    "div",
+    { style: { display: "grid", gap: "6px", maxHeight: "45vh", overflowY: "auto" } },
+    preview.errors.length > 0 &&
+      h(
+        "div",
+        { style: { display: "grid", gap: "2px" } },
+        h("div", { style: { fontSize: "12px", fontWeight: 600, color: TONES.error.fg } }, "Fix before saving"),
+        preview.errors.map((e, i) => h(Muted, { key: i, style: { color: TONES.error.fg } }, `• ${e}`)),
+      ),
+    preview.warnings.length > 0 &&
+      h(
+        "div",
+        { style: { display: "grid", gap: "2px" } },
+        h("div", { style: { fontSize: "12px", fontWeight: 600, color: TONES.warn.fg } }, "Warnings"),
+        preview.warnings.map((w, i) => h(Muted, { key: i, style: { color: TONES.warn.fg } }, `• ${w}`)),
+        h(Toggle, { checked: confirm, onChange: setConfirm, label: "I've read these; save anyway" }),
+      ),
+    preview.needsSmoke?.length > 0 && h(Muted, { style: { color: TONES.info.fg } }, `On save, ${preview.needsSmoke.join(", ")} must answer a one-line test prompt first (this can take a minute).`),
+    h(
+      "div",
+      { style: { display: "grid", gap: "2px" } },
+      h("div", { style: { fontSize: "12px", fontWeight: 600 } }, "Changes"),
+      preview.changes.map((c, i) => h("div", { key: i, style: { fontSize: "12px" } }, `• ${c}`)),
+    ),
+    preview.affected.length > 0 &&
+      h(
+        "div",
+        { style: { display: "grid", gap: "3px" } },
+        h("div", { style: { fontSize: "12px", fontWeight: 600 } }, `Agents whose chain changes (${preview.affected.length})`),
+        preview.affected.map((a) =>
+          h(
+            "div",
+            { key: a.id, style: { fontSize: "12px" } },
+            h("span", null, `${a.name}${a.peakChanged ? "" : " (fallbacks only)"}: `),
+            h(Mono, null, `${a.before[0] ?? "—"} → ${a.after[0]}`),
+          ),
+        ),
+        h(Muted, null, "Idle agents switch on the next check; running agents finish their work first."),
+      ),
+    preview.tableChanged && h(Toggle, { checked: careful, onChange: setCareful, label: "Roll out carefully: move one agent per group first and the rest after clean runs" }),
+  );
+}
+
+function ChangeBar({ count, preview, busy, open, setOpen, onDiscard, onApply, confirm, setConfirm, careful, setCareful }) {
+  const switching = preview?.affected?.filter((a) => a.peakChanged).length ?? 0;
+  const blocked = !preview || preview.errors.length > 0 || (preview.warnings.length > 0 && !confirm);
+  return h(
+    "div",
+    {
+      style: {
+        position: "sticky",
+        bottom: 0,
+        zIndex: 5,
+        display: "grid",
+        gap: "8px",
+        padding: "10px 12px",
+        borderRadius: "8px",
+        border: `1px solid ${preview?.errors?.length ? TONES.error.border : TONES.info.border}`,
+        background: "var(--card, var(--background, #111))",
+        boxShadow: "0 -4px 16px rgba(0,0,0,0.25)",
+      },
+    },
+    h(
+      "div",
+      { style: { display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: "8px" } },
+      h(
+        "span",
+        { style: { fontSize: "12px" } },
+        `${count} unsaved change${count === 1 ? "" : "s"}`,
+        preview ? ` · ${switching} agent${switching === 1 ? "" : "s"} would switch model or effort` : "",
+        preview?.errors?.length ? h("span", { style: { color: TONES.error.fg } }, ` · ${preview.errors.length} problem${preview.errors.length === 1 ? "" : "s"}`) : null,
+      ),
+      h(
+        "span",
+        { style: { display: "inline-flex", gap: "6px" } },
+        h(Button, { onClick: () => setOpen(!open) }, open ? "Hide preview" : "Preview"),
+        h(Button, { disabled: Boolean(busy), onClick: onDiscard }, "Discard"),
+        h(
+          Button,
+          { variant: "primary", disabled: Boolean(busy) || blocked, title: blocked ? "Open the preview to see what needs attention" : undefined, onClick: onApply },
+          busy === "apply" ? "Saving…" : "Apply",
+        ),
+      ),
+    ),
+    open && h(PreviewPanel, { preview, confirm, setConfirm, careful, setCareful }),
+  );
+}
+
+// ---- Page -----------------------------------------------------------------
+
+const SECTIONS = [
+  ["agents", "Agents"],
+  ["guards", "Guards"],
+];
+
+export function QuotaRouterSettingsPage({ context }) {
+  const { data, loading, error, refresh } = usePluginData("config", {});
+  const runConfig = usePluginAction("config");
+  const pushToast = usePluginToast();
+
+  const [base, setBase] = useState(null);
+  const [draft, setDraft] = useState(null);
+  const [preview, setPreview] = useState(null);
+  const [section, setSection] = useState("agents");
+  const [open, setOpen] = useState(false);
+  const [confirm, setConfirm] = useState(false);
+  const [careful, setCareful] = useState(false);
+  const [busy, setBusy] = useState(null);
+  const [actionError, setActionError] = useState(null);
+  const previewSeq = useRef(0);
+
+  const dirty = Boolean(base && draft && !sameJson(base.view, draft));
+
+  // Take fresh data from the worker unless there are unsaved edits.
+  useEffect(() => {
+    if (!data) return;
+    if (!base || !dirty) {
+      setBase(data);
+      setDraft(cloneJson(data.view));
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [data]);
+
+  const notify = useCallback(
+    (title, body, tone = "info") => {
+      try {
+        pushToast({ title, body, tone });
+      } catch {
+        // host toast unavailable
+      }
+    },
+    [pushToast],
+  );
+
+  // Ask the worker to check the draft shortly after each edit.
+  useEffect(() => {
+    if (!dirty) {
+      setPreview(null);
+      setConfirm(false);
+      return undefined;
+    }
+    const seq = ++previewSeq.current;
+    const t = setTimeout(async () => {
+      try {
+        const p = await runConfig({ kind: "preview", view: draft, baseVersion: base.version, companyId: context?.companyId });
+        if (seq === previewSeq.current) setPreview(p);
+      } catch (err) {
+        if (seq === previewSeq.current) setActionError(err?.message || String(err));
+      }
+    }, 400);
+    return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [draft, dirty]);
+
+  const discard = () => {
+    setDraft(cloneJson(base.view));
+    setPreview(null);
+    setOpen(false);
+    setActionError(null);
+  };
+
+  const reload = async () => {
+    setBase(null);
+    setDraft(null);
+    setPreview(null);
+    setActionError(null);
+    const res = await runConfig({ kind: "read", companyId: context?.companyId }).catch((err) => {
+      setActionError(err?.message || String(err));
+      return null;
+    });
+    if (res) {
+      setBase(res);
+      setDraft(cloneJson(res.view));
+    } else {
+      refresh?.();
+    }
+  };
+
+  const apply = async () => {
+    setBusy("apply");
+    setActionError(null);
+    try {
+      const res = await runConfig({ kind: "apply", view: draft, baseVersion: base.version, confirmWarnings: confirm, careful, companyId: context?.companyId });
+      if (res?.config) {
+        setBase(res.config);
+        setDraft(cloneJson(res.config.view));
+      }
+      setPreview(null);
+      setOpen(false);
+      setConfirm(false);
+      setCareful(false);
+      notify("Quota Router settings saved", res?.saved ? `${res.summary}. Undo it from the Models tab's change history.` : "Nothing to save", "success");
+    } catch (err) {
+      const msg = err?.message || String(err);
+      setActionError(msg);
+      setOpen(true);
+      notify("Quota Router settings not saved", msg, "error");
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const changeCount = preview?.changes?.length ?? (dirty ? 1 : 0);
+  const chains = preview?.chains ?? base?.chains;
+
+  if (!base || !draft) {
+    return h(
+      "div",
+      { style: { padding: "16px", display: "grid", gap: "8px" } },
+      h("h1", { style: { fontSize: "18px", margin: 0 } }, "Quota Router settings"),
+      error || actionError
+        ? h(Muted, { style: { color: TONES.error.fg } }, String(error?.message ?? error ?? actionError))
+        : h(Muted, null, loading ? "Loading…" : "No settings loaded"),
+      (error || actionError) && h("div", null, h(Button, { onClick: reload }, "Try again")),
+    );
+  }
+
+  return h(
+    "div",
+    { style: { padding: "16px", display: "grid", gap: "12px", maxWidth: "1200px", margin: "0 auto", minWidth: 0 } },
+    h(
+      "div",
+      { style: { display: "flex", flexWrap: "wrap", alignItems: "baseline", justifyContent: "space-between", gap: "8px" } },
+      h(
+        "div",
+        { style: { display: "grid", gap: "2px" } },
+        h("h1", { style: { fontSize: "18px", fontWeight: 600, margin: 0 } }, "Quota Router settings"),
+        h(Muted, null, "Changes stay in a draft until you apply them. Every save is backed up and can be undone from the Models tab's change history. Paperclip URL, company and CLI paths stay in policy.json."),
+      ),
+      h(Button, { disabled: Boolean(busy), onClick: reload, title: dirty ? "Reloading discards your draft" : undefined }, "Reload"),
+    ),
+    base.rolloutActive &&
+      h(Panel, { style: { borderColor: TONES.info.border, backgroundColor: TONES.info.bg } }, h(Muted, null, "A model change is rolling out. Agent and guard edits are fine; model and fallback edits wait until it finishes or is rolled back.")),
+    actionError && h(Panel, { style: { borderColor: TONES.error.border } }, h(Muted, { style: { color: TONES.error.fg } }, actionError)),
+    h(
+      "div",
+      { style: { display: "flex", gap: "6px", flexWrap: "wrap" } },
+      SECTIONS.map(([key, label]) => h(Button, { key, variant: section === key ? "primary" : "default", onClick: () => setSection(key) }, label)),
+    ),
+    section === "agents" && h(AgentsSection, { draft, setDraft, options: base.options ?? {}, chains, baseChains: base.chains }),
+    section === "guards" && h(GuardsSection, { draft, setDraft }),
+    dirty &&
+      h(ChangeBar, {
+        count: changeCount,
+        preview,
+        busy,
+        open,
+        setOpen,
+        onDiscard: discard,
+        onApply: apply,
+        confirm,
+        setConfirm,
+        careful,
+        setCareful,
+      }),
   );
 }

@@ -54,9 +54,13 @@ test("plugin manifest declares valid entrypoints, capabilities, job cron, and da
   assert.equal(manifest.jobs[0].jobKey, "reconcile-quotas");
   assert.equal(manifest.jobs[0].schedule.trim().split(/\s+/).length, 5);
 
-  assert.equal(manifest.ui.slots.length, 1);
+  assert.equal(manifest.ui.slots.length, 2);
   assert.equal(manifest.ui.slots[0].type, "dashboardWidget");
   assert.equal(manifest.ui.slots[0].exportName, "QuotaRouterDashboardWidget");
+  assert.equal(manifest.capabilities.includes("ui.page.register"), true);
+  const page = manifest.ui.slots.find((s) => s.type === "page");
+  assert.equal(page.exportName, "QuotaRouterSettingsPage");
+  assert.match(page.routePath, /^[a-z0-9][a-z0-9-]*$/);
 });
 
 test("buildDashboardSnapshot aggregates quotas, failovers, downgrades, deferred, and newest-first history", () => {
@@ -202,6 +206,9 @@ test("plugin UI bundle preserves unminified bare ESM imports and exports QuotaRo
   assert.equal(uiSource.includes(' from "react"'), true);
   assert.equal(uiSource.includes(' from "@paperclipai/plugin-sdk/ui"'), true);
   assert.match(uiSource, /export\s+function\s+QuotaRouterDashboardWidget\s*\(/);
+  assert.match(uiSource, /export\s+function\s+QuotaRouterSettingsPage\s*\(/);
+  assert.match(uiSource, /linkProps\(SETTINGS_ROUTE\)/);
+  assert.match(uiSource, /const SETTINGS_ROUTE = "\/quota-router";/);
 });
 
 test("plugin worker serves the settings page: config data, preview and apply (apply schedules a reconcile)", async () => {

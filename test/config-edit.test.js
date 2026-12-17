@@ -272,7 +272,9 @@ test("describeConfigChanges lists edits in plain words", () => {
   after.guards.thresholds.hardPct = 90;
   after.models.find((m) => m.id === "gpt-6.2-sol").rank = 3;
   after.roleGroups.codex_throughput.ranks["1"] = ["claude", "codex", "gemini"];
+  agentView(after, A.visual).overrides = {};
   const lines = describeConfigChanges(before, after);
+  assert.ok(lines.includes("Visual & Game Feel Consultant: gpt-6.3-astra effort high → default"));
   assert.ok(lines.includes("Visual & Game Feel Consultant: pin gpt-6.3-astra → none"));
   assert.ok(lines.includes("CTO: tier critical → standard"));
   assert.ok(lines.includes("Hard limit: 93 → 90"));
