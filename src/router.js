@@ -56,6 +56,12 @@ function catalogDeps(logPath, overrides = {}) {
   };
 }
 
+/**
+ * Agent statuses whose configuration Paperclip will not let us change. A hire
+ * waiting for board approval answers 409 pending_approval_agent_config_frozen.
+ */
+export const FROZEN_AGENT_STATUSES = new Set(["pending_approval", "terminated"]);
+
 export const DEFAULT_POLICY_PATH = path.resolve(import.meta.dirname, "..", "config", "policy.json");
 export const DEFAULT_STATE_PATH = path.join(os.homedir(), ".paperclip", "quota-router-state.json");
 export const DEFAULT_LOG_PATH = path.join(
@@ -457,6 +463,29 @@ async function reconcileUnlocked({
     }
     const plain = decision.explain?.summary || decision.reason;
 
+    if (FROZEN_AGENT_STATUSES.has(currentAgent.status)) {
+      // Leave it alone until Paperclip lets its settings change (board approval).
+      const prevProfile = prevState.agentProfiles?.[agentPolicy.id];
+      if (decision.changed && !dryRun && prevProfile?.held !== currentAgent.status) {
+        await appendLog(
+          `HOLD ${agentPolicy.name} (${currentAgent.status}): desired ${decision.targetProfile.adapterType}/${decision.targetProfile.model}; Paperclip won't change its settings until it is approved`,
+          logPath,
+        );
+      }
+      nextAgentProfiles[agentPolicy.id] = {
+        ...(prevProfile || {}),
+        name: agentPolicy.name,
+        activeAdapter: currentAgent.adapterType,
+        activeModel: currentAgent.adapterConfig?.model,
+        desiredIndex: decision.targetIndex,
+        reason: plain,
+        deferred: decision.changed,
+        held: currentAgent.status,
+      };
+      decisions.push({ ...decision, deferred: decision.changed, held: currentAgent.status });
+      continue;
+    }
+
     if (decision.changed && !decision.deferred && !dryRun) {
       const nextCfg = buildCleanAdapterConfig({
         currentConfig: currentAgent.adapterConfig || {},
@@ -482,7 +511,17 @@ async function reconcileUnlocked({
         };
       }
 
-      await patchAgent(policy.paperclipBaseUrl, agentPolicy.id, payload);
+      try {
+        await patchAgent(policy.paperclipBaseUrl, agentPolicy.id, payload);
+      } catch (err) {
+        // One agent Paperclip refuses must not stop the check for everyone after it.
+        await appendLog(`ERROR applying ${agentPolicy.name}: ${err?.message || err}`, logPath);
+        if (prevState.agentProfiles?.[agentPolicy.id]) {
+          nextAgentProfiles[agentPolicy.id] = prevState.agentProfiles[agentPolicy.id];
+        }
+        decisions.push({ ...decision, applyError: String(err?.message || err) });
+        continue;
+      }
       if (decision.adapterChanged) {
         await resetAgentSession(policy.paperclipBaseUrl, agentPolicy.id);
       }
