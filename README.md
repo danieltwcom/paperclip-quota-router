@@ -106,6 +106,29 @@ Once installed and `ready`:
 
 ---
 
+## Settings page (edit policy.json visually)
+
+The widget's **Configure** button opens a full-width **Quota Router settings** page (`/<company>/quota-router`). It edits `config/policy.json` for you:
+
+| Section | What you can change |
+|---|---|
+| **Agents** | Role group, pin (first model), priority tier, "lock on first model" (`keepOnModel`), effort per model in the agent's chain, Gemini swarm mode and workers. Each row shows the chain it produces, and your draft's new chain in blue. Leftover per-model settings (for a model no longer in the chain) can be removed or moved to the model that replaced it. |
+| **Models** | The ranking grid: rank, status (active / on hold / retired), default effort, "only for these groups", and preference order when a provider has two models at one rank. **Add a model** from the last scan or by id. |
+| **Fallback order** | Per role group and rank, the provider order, adding or removing providers and ranks, soft shift, the group's tier. Create a group (copying another's order) or delete an unused one. |
+| **Guards** | Soft / hard / return-below limits and the quota-error cooldown, the flexible tier's limits, forecast, load spreading, inbox alerts, protected models and the rollout guardrails. |
+
+How saving works:
+
+- Edits collect in a **draft**. The bar at the bottom shows how many agents would switch; **Preview** lists problems, warnings, every change and each affected agent's chain before → after.
+- The worker checks every draft with the same rules as AI suggestions (every group keeps a model at every rank, pins are active, limits are in order: return below < soft < hard). Problems block saving. Warnings (a protected model re-ranked, leftover settings, an unusual effort value) need a tick to confirm; warnings already in the file before your edit don't.
+- A model that becomes active must answer a one-line test prompt through its real CLI first; that runs when you apply.
+- **Apply** writes `policy.json` once, with a backup in `config/backups/`, a "you (dashboard)" entry in the change history and **Undo last change** (Models tab). Undo keeps agents auto-added since.
+- If `policy.json` changed since you opened the page (an approved suggestion, a hand edit), Apply refuses and asks you to reload.
+- Table and fallback edits apply to every idle agent on the next check. Tick **Roll out carefully** to move one agent per group first, like an AI suggestion. While a rollout runs, table and fallback edits wait; agent and guard edits still work.
+- Not on the page: Paperclip URL, company id, workspace folder and CLI paths. Edit those in the file.
+
+After upgrading, Paperclip may ask you to approve the plugin's new `ui.page.register` permission once.
+
 ## Model Ranking Table (policy v2)
 
 Instead of writing a fallback chain for every agent, `policy.json` can hold one **models table** and a few **role groups**. Every agent's chain is generated from them, so a new model release is a one-row edit.
@@ -242,6 +265,8 @@ paperclip-quota-router/
 │       └── index.js          # Paperclip Dashboard Widget component
 ├── src/
 │   ├── cli.js                # CLI entrypoint: status, once [--dry-run], daemon
+│   ├── config-edit.js        # Settings page: editable view, checks, chain preview
+│   ├── config-actions.js     # Settings page: read / preview / apply
 │   ├── paperclip.js          # Paperclip REST API client
 │   ├── planner.js            # Quality-first profile selector & clean config builder
 │   ├── probes.js             # Live Gemini, Codex, Claude & reactive quota probes

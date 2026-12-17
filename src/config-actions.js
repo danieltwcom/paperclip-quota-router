@@ -47,6 +47,7 @@ export function summarizeChanges(lines) {
 
 export function readConfig({ policy, catalog }) {
   return {
+    warnings: checkConfig(policy, policy).warnings,
     view: editableConfig(policy),
     version: policyVersion(policy),
     chains: chainsFor(policy),
@@ -64,7 +65,11 @@ export function readConfig({ policy, catalog }) {
 /** Check a draft without saving. */
 export function previewConfig({ policy, catalog, view, baseVersion = null, nowMs = Date.now() }) {
   const next = applyConfig(policy, view);
-  const { errors, warnings } = checkConfig(next, policy);
+  const { errors, warnings: all } = checkConfig(next, policy);
+  // Warnings the saved policy already has don't need a confirm on every later edit.
+  const existing = new Set(checkConfig(policy, policy).warnings);
+  const warnings = all.filter((w) => !existing.has(w));
+  const existingWarnings = all.filter((w) => existing.has(w));
   const stale = Boolean(baseVersion) && baseVersion !== policyVersion(policy);
   if (stale) errors.unshift("policy.json changed since you opened this page. Reload to see the latest, then make your edit again.");
   const table = tableChanged(policy, next);
@@ -73,6 +78,7 @@ export function previewConfig({ policy, catalog, view, baseVersion = null, nowMs
     stale,
     errors,
     warnings,
+    existingWarnings,
     changes: describeConfigChanges(editableConfig(policy), editableConfig(next)),
     affected: chainDiff(policy, next).sort((a, b) => Number(b.peakChanged) - Number(a.peakChanged)),
     chains: chainsFor(next),
