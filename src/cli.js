@@ -151,8 +151,7 @@ async function cmdTestAlert() {
   const policy = await loadPolicy();
   const settings = boardAlertSettings(policy);
   const out = await sendTestBoardAlert({ policy });
-  console.log(`Desktop: ${settings.desktop.enabled ? (out.desktop?.ok ? "sent" : `failed (${out.desktop?.error})`) : "off"}`);
-  console.log(`Phone:   ${settings.phone.enabled ? (out.phone?.ok ? `sent to ntfy topic ${settings.phone.topic}` : `failed (${out.phone?.error})`) : "off"}`);
+  console.log(`Desktop pop-up: ${settings.desktop.enabled ? (out.desktop?.ok ? "sent" : `failed (${out.desktop?.error})`) : "off"}`);
 }
 
 async function cmdBoardCheck() {
