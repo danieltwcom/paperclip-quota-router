@@ -8,6 +8,13 @@
     "codex": "codex"
   },
   "pollIntervalSec": 180,
+  "boardAlerts": {
+    "enabled": true,
+    "pollSeconds": 60,
+    "remindEveryMinutes": 60,
+    "desktop": { "enabled": true },
+    "phone": { "enabled": false, "server": "https://ntfy.sh", "topic": null, "includeTitles": true }
+  },
   "thresholds": {
     "softPct": 80,
     "hardPct": 93,
