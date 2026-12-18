@@ -40,7 +40,7 @@ export const DEFAULT_BOARD_ALERT_SETTINGS = {
   remindEveryMinutes: 60,
   kinds: DEFAULT_BOARD_ALERT_KINDS,
   desktop: { enabled: true },
-  phone: { enabled: false, server: "https://ntfy.sh", topic: null, includeTitles: true },
+  phone: { enabled: false, server: "https://ntfy.sh", topic: null, includeTitles: true, linkBaseUrl: null },
 };
 
 export function boardAlertSettings(policy) {
@@ -144,23 +144,37 @@ export function formatBoardAlert({ fresh, reminders, memory, baseUrl, includeTit
   }
   const lines = all.slice(0, 3).map((it) => itemLine(it, includeTitles));
   if (n > 3) lines.push(`and ${n - 3} more in the Inbox`);
-  const first = all[0];
-  const url = first?.href ? `${baseUrl}${first.href.startsWith("/") ? "" : "/"}${first.href}` : `${baseUrl}/`;
-  return { title, body: lines.join("\n"), url, count: n, ids: all.map((it) => it.id) };
+  // Each button opens that exact item; past three items, the last button opens the Inbox.
+  const withHref = all.filter((it) => it.href);
+  const prefix = withHref[0]?.href.match(/^\/([^/#?]+)\//)?.[1] ?? null;
+  const inboxHref = prefix ? `/${prefix}/inbox` : "/";
+  const links = withHref.slice(0, n > 3 ? 2 : 3).map((it) => ({ label: `Open ${it.issueIdentifier ?? "item"}`, href: it.href }));
+  if (n > 3 || !links.length) links.push({ label: "Open Inbox", href: inboxHref });
+  const href = withHref[0]?.href ?? inboxHref;
+  return { title, body: lines.join("\n"), href, url: joinUrl(baseUrl, href), links, count: n, ids: all.map((it) => it.id) };
+}
+
+function joinUrl(base, href) {
+  return `${String(base ?? "").replace(/\/+$/, "")}${href.startsWith("/") ? "" : "/"}${href}`;
 }
 
 function xmlEscape(s) {
   return String(s).replace(/[<>&"']/g, (c) => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;", '"': "&quot;", "'": "&apos;" })[c]);
 }
 
-/** PowerShell script that shows a Windows toast; clicking it opens `url`. */
-export function windowsToastScript({ title, body, url }) {
+/** PowerShell script that shows a Windows toast; clicking it opens `url`, and each button opens one item. */
+export function windowsToastScript({ title, body, url, links = [], baseUrl = null }) {
   const lines = String(body).split("\n");
   const textNodes = [title, lines[0] ?? "", lines.slice(1).join("\n")]
     .filter((t, i) => i < 2 || t)
     .map((t) => `<text>${xmlEscape(t)}</text>`)
     .join("");
-  const xml = `<toast activationType="protocol" launch="${xmlEscape(url)}" scenario="reminder"><visual><binding template="ToastGeneric">${textNodes}</binding></visual><actions><action content="Open Paperclip" activationType="protocol" arguments="${xmlEscape(url)}"/><action content="Dismiss" activationType="system" arguments="dismiss"/></actions><audio src="ms-winsoundevent:Notification.Reminder"/></toast>`;
+  const buttonLinks = links.length && baseUrl ? links.map((l) => ({ label: l.label, url: joinUrl(baseUrl, l.href) })) : [{ label: "Open Paperclip", url }];
+  const buttons = buttonLinks
+    .slice(0, 4)
+    .map((l) => `<action content="${xmlEscape(l.label)}" activationType="protocol" arguments="${xmlEscape(l.url)}"/>`)
+    .join("");
+  const xml = `<toast activationType="protocol" launch="${xmlEscape(url)}" scenario="reminder"><visual><binding template="ToastGeneric">${textNodes}</binding></visual><actions>${buttons}<action content="Dismiss" activationType="system" arguments="dismiss"/></actions><audio src="ms-winsoundevent:Notification.Reminder"/></toast>`;
   // PowerShell's own AppUserModelID is registered on every Windows install, so no setup is needed.
   return [
     "$ErrorActionPreference = 'Stop'",
@@ -204,16 +218,34 @@ export function showWindowsToast(note, { spawnImpl = spawn, platform = process.p
   });
 }
 
+/**
+ * ntfy push. The phone can only open a link it can reach: set
+ * `phone.linkBaseUrl` (for example a Tailscale address of this PC) to make the
+ * notification open the item; without it the push carries no link, because
+ * 127.0.0.1 on a phone is the phone itself.
+ */
+export function phonePushRequest(note, phone) {
+  const server = String(phone.server || "https://ntfy.sh").replace(/\/+$/, "");
+  // Plain-ASCII headers: non-ASCII header values are not portable.
+  const ascii = (t) => String(t).replace(/[^\x20-\x7e]/g, "-");
+  const headers = { Title: ascii(note.title), Priority: "high", Tags: "bell" };
+  const linkBase = phone.linkBaseUrl ? String(phone.linkBaseUrl) : null;
+  if (linkBase && note.href) {
+    headers.Click = joinUrl(linkBase, note.href);
+    const links = (note.links ?? []).slice(0, 3);
+    if (links.length) headers.Actions = links.map((l) => `view, ${ascii(l.label).replace(/[,;]/g, " ")}, ${joinUrl(linkBase, l.href)}`).join("; ");
+  }
+  return { url: `${server}/${encodeURIComponent(phone.topic)}`, headers, body: note.body };
+}
+
 export async function sendPhonePush(note, phone, fetchImpl = fetch) {
   if (!phone?.topic) return { ok: false, error: "no ntfy topic set" };
-  const server = String(phone.server || "https://ntfy.sh").replace(/\/+$/, "");
-  // Plain-ASCII headers: ntfy reads the title from a header, and non-ASCII header values are not portable.
-  const asciiTitle = note.title.replace(/[^\x20-\x7e]/g, "-");
-  const res = await fetchImpl(`${server}/${encodeURIComponent(phone.topic)}`, {
+  const req = phonePushRequest(note, phone);
+  const res = await fetchImpl(req.url, {
     method: "POST",
     signal: AbortSignal.timeout(15_000),
-    headers: { Title: asciiTitle, Priority: "high", Tags: "bell" },
-    body: note.body,
+    headers: req.headers,
+    body: req.body,
   });
   return res.ok ? { ok: true } : { ok: false, error: `ntfy ${res.status}` };
 }
@@ -254,7 +286,7 @@ export async function runBoardAlertCheck({
   const note = formatBoardAlert({ ...plan, baseUrl, includeTitles: true, nowMs });
   const out = { checked: true, announced: note?.count ?? 0, waiting: Object.keys(plan.memory.notified).length };
   if (note) {
-    if (settings.desktop.enabled) out.desktop = await toast(note).catch((err) => ({ ok: false, error: err.message }));
+    if (settings.desktop.enabled) out.desktop = await toast({ ...note, baseUrl }).catch((err) => ({ ok: false, error: err.message }));
     if (settings.phone.enabled) {
       // The phone push leaves this PC (ntfy server), so its text can leave out titles.
       const phoneNote = settings.phone.includeTitles === false ? formatBoardAlert({ ...plan, baseUrl, includeTitles: false, nowMs }) : note;

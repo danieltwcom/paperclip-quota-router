@@ -13,7 +13,7 @@
     "pollSeconds": 60,
     "remindEveryMinutes": 60,
     "desktop": { "enabled": true },
-    "phone": { "enabled": false, "server": "https://ntfy.sh", "topic": null, "includeTitles": true }
+    "phone": { "enabled": false, "server": "https://ntfy.sh", "topic": null, "includeTitles": true, "linkBaseUrl": null }
   },
   "thresholds": {
     "softPct": 80,

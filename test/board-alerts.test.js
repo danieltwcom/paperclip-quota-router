@@ -5,6 +5,7 @@ import {
   boardAlertSettings,
   fetchAttentionItems,
   normalizeAttentionItem,
+  phonePushRequest,
   formatBoardAlert,
   planBoardAlerts,
   runBoardAlertCheck,
@@ -223,4 +224,35 @@ test("check: a failed delivery does not throw", async () => {
   assert.equal(out.announced, 1);
   assert.deepEqual(out.phone, { ok: false, error: "offline" });
   assert.equal(out.desktop.ok, false);
+});
+
+test("links: each item gets its own button; past three, the last one opens the Inbox", () => {
+  const one = formatBoardAlert({ fresh: [question], reminders: [], memory: { notified: {} }, baseUrl: BASE, nowMs: NOW });
+  assert.deepEqual(one.links, [{ label: "Open DOU-1507", href: "/DOU/issues/DOU-1507#document-decision" }]);
+  const items = [question, ...[1, 2, 3].map((i) => ({ ...question, id: `q${i}`, issueIdentifier: `DOU-${i}`, href: `/DOU/issues/DOU-${i}` }))];
+  const many = formatBoardAlert({ fresh: items, reminders: [], memory: { notified: {} }, baseUrl: BASE, nowMs: NOW });
+  assert.deepEqual(many.links.map((l) => l.label), ["Open DOU-1507", "Open DOU-1", "Open Inbox"]);
+  assert.equal(many.links[2].href, "/DOU/inbox");
+  const noHref = formatBoardAlert({ fresh: [{ ...approval, href: null }], reminders: [], memory: { notified: {} }, baseUrl: BASE, nowMs: NOW });
+  assert.equal(noHref.url, `${BASE}/`);
+});
+
+test("toast: clicking opens the first item; each button opens its own item", () => {
+  const note = formatBoardAlert({ fresh: [question, approval], reminders: [], memory: { notified: {} }, baseUrl: BASE, nowMs: NOW });
+  const script = windowsToastScript({ ...note, baseUrl: BASE });
+  assert.match(script, /launch="http:\/\/localhost:3100\/DOU\/issues\/DOU-1507#document-decision"/);
+  assert.match(script, /<action content="Open DOU-1507" activationType="protocol" arguments="http:\/\/localhost:3100\/DOU\/issues\/DOU-1507#document-decision"\/>/);
+  assert.match(script, /<action content="Open item" activationType="protocol" arguments="http:\/\/localhost:3100\/DOU\/approvals\/1"\/>/);
+});
+
+test("phone: links only when a reachable address is set", () => {
+  const note = formatBoardAlert({ fresh: [question, approval], reminders: [], memory: { notified: {} }, baseUrl: BASE, nowMs: NOW });
+  const plain = phonePushRequest(note, { topic: "t" });
+  assert.equal(plain.headers.Click, undefined, "127.0.0.1 would open the phone itself");
+  const linked = phonePushRequest(note, { topic: "t", linkBaseUrl: "https://pc.tailnet.ts.net/" });
+  assert.equal(linked.headers.Click, "https://pc.tailnet.ts.net/DOU/issues/DOU-1507#document-decision");
+  assert.equal(
+    linked.headers.Actions,
+    "view, Open DOU-1507, https://pc.tailnet.ts.net/DOU/issues/DOU-1507#document-decision; view, Open item, https://pc.tailnet.ts.net/DOU/approvals/1",
+  );
 });
