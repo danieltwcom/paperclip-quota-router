@@ -145,27 +145,6 @@ async function cmdMigratePolicy(write) {
   console.log(`Saved ${policyPath}`);
 }
 
-async function cmdTestAlert() {
-  const { loadPolicy } = await import("./router.js");
-  const { sendTestBoardAlert, boardAlertSettings } = await import("./board-alerts.js");
-  const policy = await loadPolicy();
-  const settings = boardAlertSettings(policy);
-  const out = await sendTestBoardAlert({ policy });
-  console.log(`Desktop: ${settings.desktop.enabled ? (out.desktop?.ok ? "sent" : `failed (${out.desktop?.error})`) : "off"}`);
-  console.log(`Phone:   ${settings.phone.enabled ? (out.phone?.ok ? `sent to ntfy topic ${settings.phone.topic}` : `failed (${out.phone?.error})`) : "off"}`);
-}
-
-async function cmdBoardCheck() {
-  const { loadPolicy } = await import("./router.js");
-  const { fetchAttentionItems, boardAlertSettings } = await import("./board-alerts.js");
-  const policy = await loadPolicy();
-  const kinds = new Set(boardAlertSettings(policy).kinds);
-  const items = await fetchAttentionItems(policy.paperclipBaseUrl, policy.companyId);
-  const waiting = items.filter((it) => kinds.has(it.sourceKind));
-  console.log(`${waiting.length} item(s) waiting on you in the Paperclip Inbox (${items.length} in the Inbox in all).`);
-  for (const it of waiting) console.log(`- [${it.sourceKind}] ${it.agentName ?? ""}: ${it.title ?? it.issueTitle} (${it.issueIdentifier ?? "-"})`);
-}
-
 const args = process.argv.slice(2);
 const sub = args[0] || "status";
 const dryRun = args.includes("--dry-run");
@@ -178,11 +157,7 @@ if (sub === "status") {
   await cmdDaemon();
 } else if (sub === "migrate-policy") {
   await cmdMigratePolicy(args.includes("--write"));
-} else if (sub === "test-alert") {
-  await cmdTestAlert();
-} else if (sub === "board-check") {
-  await cmdBoardCheck();
 } else {
-  console.error("Usage: node src/cli.js [status|once [--dry-run]|daemon|migrate-policy [--write]|test-alert|board-check]");
+  console.error("Usage: node src/cli.js [status|once [--dry-run]|daemon|migrate-policy [--write]]");
   process.exit(1);
 }

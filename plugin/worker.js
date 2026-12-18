@@ -6,7 +6,6 @@ import path from "node:path";
 import { fetchAgents } from "../src/paperclip.js";
 import { acquireRouterLock, describeHolder, releaseRouterLock } from "../src/instance-lock.js";
 import { alertSettings, computeAlerts, syncAlertIssues } from "../src/alerts.js";
-import { boardAlertSettings, runBoardAlertCheck, sendTestBoardAlert } from "../src/board-alerts.js";
 import {
   DEFAULT_POLICY_PATH,
   appendLog,
@@ -88,8 +87,6 @@ export function createQuotaRouterPlugin(deps = {}) {
     codeChanged: deps.codeChanged ?? (() => codeChangedSince(LOADED_AT_MS)),
     startupDelays: deps.startupDelays ?? STARTUP_RETRY_DELAYS_MS,
     syncAlerts: deps.syncAlerts ?? null,
-    runBoardAlertCheck: deps.runBoardAlertCheck ?? runBoardAlertCheck,
-    sendTestBoardAlert: deps.sendTestBoardAlert ?? sendTestBoardAlert,
     fetchCompany:
       deps.fetchCompany ??
       (async (baseUrl, companyId) => {
@@ -143,45 +140,6 @@ export function createQuotaRouterPlugin(deps = {}) {
       }
       alertsLastError = message;
       alertsBlockedUntil = Date.now() + 3600_000;
-    }
-  }
-
-  // Board alerts: a Windows pop-up (and phone push) when something in the
-  // Paperclip Inbox is waiting on the person. Runs on its own timer, apart from
-  // the 3-minute reconcile, so a question is announced within a minute.
-  let boardTimer = null;
-  let boardCheckRunning = false;
-  let boardLastError = null;
-  let boardLastResult = null;
-
-  async function boardAlertTick() {
-    if (shuttingDown || boardCheckRunning) return;
-    boardCheckRunning = true;
-    let pollSeconds = 60;
-    try {
-      const policy = await api.loadPolicy(resolvePolicyPath());
-      const settings = boardAlertSettings(policy);
-      pollSeconds = Math.max(20, Number(settings.pollSeconds) || 60);
-      const out = await api.runBoardAlertCheck({ policy });
-      boardLastResult = { at: new Date().toISOString(), ...out, note: undefined };
-      if (out.announced) {
-        const failed = [out.desktop, out.phone].filter((r) => r && !r.ok).map((r) => r.error);
-        await api
-          .appendLog(`BOARD ALERT ${out.announced} item(s) waiting on you: ${out.note?.body.replace(/\n/g, " | ")}${failed.length ? ` (delivery failed: ${failed.join("; ")})` : ""}`)
-          .catch(() => {});
-      }
-      if (boardLastError) await api.appendLog("BOARD ALERT checks working again").catch(() => {});
-      boardLastError = null;
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      if (message !== boardLastError) await api.appendLog(`BOARD ALERT check failed: ${message}`).catch(() => {});
-      boardLastError = message;
-    } finally {
-      boardCheckRunning = false;
-      if (!shuttingDown) {
-        boardTimer = setTimeout(boardAlertTick, pollSeconds * 1000);
-        boardTimer.unref?.();
-      }
     }
   }
 
@@ -577,11 +535,6 @@ export function createQuotaRouterPlugin(deps = {}) {
         return out?.result ?? null;
       });
 
-      ctx.actions.register("test-board-alert", async () => {
-        const policy = await api.loadPolicy(resolvePolicyPath());
-        return api.sendTestBoardAlert({ policy });
-      });
-
       ctx.actions.register("reconcile", async () => {
         await runSerializedReconcile("manual");
         const snapshot = await getSnapshot({ fresh: false });
@@ -610,9 +563,6 @@ export function createQuotaRouterPlugin(deps = {}) {
         startupTimer.unref?.();
       };
       startupAttempt(0);
-
-      boardTimer = setTimeout(boardAlertTick, 15_000);
-      boardTimer.unref?.();
     },
 
     async onValidateConfig(config) {
@@ -646,7 +596,6 @@ export function createQuotaRouterPlugin(deps = {}) {
           lastRunSummary,
           lastError,
           alertsError: alertsLastError,
-          boardAlerts: { lastResult: boardLastResult, lastError: boardLastError },
         },
       };
     },
@@ -660,10 +609,6 @@ export function createQuotaRouterPlugin(deps = {}) {
       if (startupTimer) {
         clearTimeout(startupTimer);
         startupTimer = null;
-      }
-      if (boardTimer) {
-        clearTimeout(boardTimer);
-        boardTimer = null;
       }
       await api.releaseLock({}).catch(() => {});
       ctxRef?.logger.info("Quota router plugin worker stopped");
