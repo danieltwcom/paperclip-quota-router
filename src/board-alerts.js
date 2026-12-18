@@ -155,8 +155,15 @@ function joinUrl(base, href) {
   return `${String(base ?? "").replace(/\/+$/, "")}${href.startsWith("/") ? "" : "/"}${href}`;
 }
 
+/**
+ * Escape for XML inside a PowerShell single-quoted string. Every non-ASCII
+ * character becomes a numeric reference: PowerShell treats the curly quotes
+ * ‘ ’ ‚ ‛ as quote marks, so a title like "rider’s" would end the string.
+ */
 function xmlEscape(s) {
-  return String(s).replace(/[<>&"']/g, (c) => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;", '"': "&quot;", "'": "&apos;" })[c]);
+  return String(s)
+    .replace(/[<>&"']/g, (c) => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;", '"': "&quot;", "'": "&apos;" })[c])
+    .replace(/[^\x20-\x7e]/gu, (c) => (c === "\n" ? c : `&#${c.codePointAt(0)};`));
 }
 
 /** PowerShell script that shows a Windows toast; clicking it opens `url`, and each button opens one item. */

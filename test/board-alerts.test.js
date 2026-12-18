@@ -212,3 +212,9 @@ test("toast: clicking opens the first item; each button opens its own item", () 
   assert.match(script, /<action content="Open DOU-1507" activationType="protocol" arguments="http:\/\/localhost:3100\/DOU\/issues\/DOU-1507#document-decision"\/>/);
   assert.match(script, /<action content="Open item" activationType="protocol" arguments="http:\/\/localhost:3100\/DOU\/approvals\/1"\/>/);
 });
+
+test("toast script is plain ASCII, so curly quotes in titles can't end the PowerShell string", () => {
+  const script = windowsToastScript({ title: "Paperclip", body: "W12B R7 rails - Check the rider’s controls ‘now’ · 🚂", url: "http://x/" });
+  assert.ok(/^[\x00-\x7e]*$/.test(script), "no non-ASCII characters");
+  assert.match(script, /rider&#8217;s controls &#8216;now&#8217; &#183; &#128642;/);
+});
