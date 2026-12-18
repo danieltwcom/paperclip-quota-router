@@ -146,7 +146,7 @@ export function createQuotaRouterPlugin(deps = {}) {
     }
   }
 
-  // Board alerts: a Windows pop-up (and phone push) when something in the
+  // Board alerts: a Windows pop-up when something in the
   // Paperclip Inbox is waiting on the person. Runs on its own timer, apart from
   // the 3-minute reconcile, so a question is announced within a minute.
   let boardTimer = null;
@@ -165,7 +165,7 @@ export function createQuotaRouterPlugin(deps = {}) {
       const out = await api.runBoardAlertCheck({ policy });
       boardLastResult = { at: new Date().toISOString(), ...out, note: undefined };
       if (out.announced) {
-        const failed = [out.desktop, out.phone].filter((r) => r && !r.ok).map((r) => r.error);
+        const failed = [out.desktop].filter((r) => r && !r.ok).map((r) => r.error);
         await api
           .appendLog(`BOARD ALERT ${out.announced} item(s) waiting on you: ${out.note?.body.replace(/\n/g, " | ")}${failed.length ? ` (delivery failed: ${failed.join("; ")})` : ""}`)
           .catch(() => {});
