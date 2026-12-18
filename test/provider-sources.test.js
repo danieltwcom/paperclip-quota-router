@@ -60,6 +60,38 @@ test("Codex list comes from the CLI cache and skips hidden models", async () => 
   assert.equal(res.fetchedAt, "2026-12-15T08:44:49Z");
 });
 
+test("Codex cache also gives each listed model's reasoning efforts", async () => {
+  const file = tmpFile("models_cache.json", {
+    fetched_at: "2026-12-18T07:15:02Z",
+    models: [
+      {
+        slug: "gpt-6.3-astra",
+        visibility: "list",
+        supported_reasoning_levels: ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"].map((effort) => ({ effort, description: "x" })),
+      },
+      { slug: "gpt-6-luna", supported_reasoning_levels: [{ effort: "low" }, { effort: "max" }, { effort: "Bad Value" }] },
+      { slug: "gpt-internal", visibility: "hide", supported_reasoning_levels: [{ effort: "low" }] },
+      { slug: "gpt-old" },
+    ],
+  });
+  const res = await readCodexModelsCache(file);
+  assert.deepEqual(res.efforts, {
+    "gpt-6.3-astra": ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
+    "gpt-6-luna": ["low", "max"],
+  });
+  const lists = await readProviderModelLists({ deps: { anthropic: async () => [], codex: async () => res, agy: async () => [] } });
+  assert.deepEqual(lists.codexEfforts, res.efforts);
+});
+
+test("discovery keeps the last Codex effort list when the cache could not be read", () => {
+  const models = [{ provider: "codex", id: "gpt-6.3-astra", rank: 1, status: "active" }];
+  const base = normalizeCatalogState({ sourcesVersion: DISCOVERY_SOURCES_VERSION, seen: { codex: ["gpt-6.3-astra"] } });
+  const first = recordDiscovery(base, { available: { codex: ["gpt-6.3-astra"] }, errors: [], codexEfforts: { "gpt-6.3-astra": ["low", "max"] } }, models, NOW);
+  assert.deepEqual(first.catalog.codexEfforts, { "gpt-6.3-astra": ["low", "max"] });
+  const second = recordDiscovery(first.catalog, { available: { codex: ["gpt-6.3-astra"] }, errors: ["codex (CLI cache): no cache"] }, models, NOW + 1000);
+  assert.deepEqual(second.catalog.codexEfforts, { "gpt-6.3-astra": ["low", "max"] });
+});
+
 test("agy models output is parsed (header lines and 'auto' ignored)", () => {
   assert.deepEqual(
     parseAgyModelsList("Fetching available models...\nauto\tdefault\ngemini-4-neon-high\tGemini 4 Neon (High)\r\ngemini-4-neon-xhigh\tGemini 4 Neon (XHigh)\n"),

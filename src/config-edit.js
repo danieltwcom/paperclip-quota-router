@@ -3,7 +3,7 @@
  *
  * editableConfig(policy) -> view   (what the page shows)
  * applyConfig(policy, view) -> policy  (pure; only editable parts change)
- * checkConfig(next, old) -> { errors, warnings }
+ * checkConfig(next, old, { codexEfforts }?) -> { errors, warnings }
  * chainDiff(old, next) -> per-agent chain before/after
  * describeConfigChanges(oldView, newView) -> plain-language change list
  *
@@ -19,11 +19,35 @@ import { DEFAULT_ALERT_SETTINGS } from "./alerts.js";
 export const DEFAULT_THRESHOLDS = { softPct: 80, hardPct: 93, restorePct: 70, reactiveCooldownMin: 20 };
 export const DEFAULT_BALANCE = { enabled: true, maxShare: 0.6 };
 
-/** Effort values each CLI accepts, offered in the dropdowns. Other values are kept but flagged. */
+/**
+ * Effort values each CLI accepts, offered in the dropdowns. Other values are kept but flagged.
+ * Codex models each accept only some of these; the Codex CLI's model cache says which
+ * (catalog.codexEfforts), and the dropdowns and checks use that list when it is known.
+ */
 export const EFFORTS = {
   claude: ["low", "medium", "high", "xhigh", "max"],
-  codex: ["minimal", "low", "medium", "high", "xhigh"],
+  codex: ["minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
 };
+
+/** Codex efforts that cost far more than the others: a warning on every save that sets them. */
+export const HEAVY_EFFORTS = {
+  ultra: "runs subagents in parallel inside one run, so it uses several agents' worth of the Codex allowance",
+  persistent: "keeps one run going for hours; Paperclip still stops the run at the agent's time limit, and OpenAI says it can reach usage limits sooner",
+};
+
+/** Efforts a model accepts: the Codex cache's list for that model when known, else the provider list. */
+export function effortsFor(provider, modelId, codexEfforts = {}) {
+  if (provider === "codex" && Array.isArray(codexEfforts?.[modelId]) && codexEfforts[modelId].length) return codexEfforts[modelId];
+  return EFFORTS[provider] ?? [];
+}
+
+function effortWarnings(label, provider, modelId, value, codexEfforts) {
+  const out = [];
+  const allowed = effortsFor(provider, modelId, codexEfforts);
+  if (!allowed.includes(value)) out.push(`${label}: effort "${value}" for ${modelId} is not one of ${allowed.join(", ")}`);
+  else if (provider === "codex" && HEAVY_EFFORTS[value]) out.push(`${label}: effort "${value}" for ${modelId} ${HEAVY_EFFORTS[value]}`);
+  return out;
+}
 const EFFORT_KEY = { claude: "effort", codex: "modelReasoningEffort" };
 
 const PROVIDER_LABELS = { claude: "Claude", codex: "Codex", gemini: "Gemini" };
@@ -216,7 +240,7 @@ function checkGuards(g, errors) {
   if (!Array.isArray(g.protectedModels)) errors.push("Protected models must be a list");
 }
 
-function checkOverrides(agent, chain, warnings, errors) {
+function checkOverrides(agent, chain, warnings, errors, codexEfforts) {
   const inChain = new Map(chain.map((p) => [p.model, p]));
   for (const [modelId, o] of Object.entries(agent.overrides ?? {})) {
     if (!o || typeof o !== "object" || Array.isArray(o)) {
@@ -232,7 +256,7 @@ function checkOverrides(agent, chain, warnings, errors) {
     if (!provider) continue;
     const value = o[EFFORT_KEY[provider]];
     if (typeof value !== "string" || !/^[a-z]+$/.test(value)) errors.push(`${agent.name}: effort for ${modelId} must be a word like "high"`);
-    else if (!EFFORTS[provider].includes(value)) warnings.push(`${agent.name}: effort "${value}" for ${modelId} is not one of ${EFFORTS[provider].join(", ")}`);
+    else warnings.push(...effortWarnings(agent.name, provider, modelId, value, codexEfforts));
   }
 }
 
@@ -241,7 +265,7 @@ function checkOverrides(agent, chain, warnings, errors) {
  * Protected models and locked agents only warn here: they guard against AI
  * suggestions, and this is the person's own edit.
  */
-export function checkConfig(next, old) {
+export function checkConfig(next, old, { codexEfforts = {} } = {}) {
   const errors = [];
   const warnings = [];
   const settings = catalogSettings(next);
@@ -256,8 +280,8 @@ export function checkConfig(next, old) {
     for (const g of Array.isArray(m?.groups) ? m.groups : []) {
       if (!next.roleGroups?.[g]) errors.push(`${m.id}: "only for" names unknown role group "${g}"`);
     }
-    if (m?.effort !== undefined && EFFORTS[m.provider] && !EFFORTS[m.provider].includes(m.effort)) {
-      warnings.push(`${m.id}: default effort "${m.effort}" is not one of ${EFFORTS[m.provider].join(", ")}`);
+    if (m?.effort !== undefined && EFFORTS[m.provider]) {
+      warnings.push(...effortWarnings(`${m.id} default`, m.provider, m.id, m.effort, codexEfforts));
     }
   }
 
@@ -295,7 +319,7 @@ export function checkConfig(next, old) {
       if (!errors.some((e) => e.includes(agent.name) && agent.pin && e.includes(agent.pin))) errors.push(msg);
       continue;
     }
-    checkOverrides(agent, chain, warnings, errors);
+    checkOverrides(agent, chain, warnings, errors, codexEfforts);
   }
 
   checkGuards(editableConfig(next).guards, errors);

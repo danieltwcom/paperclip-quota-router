@@ -6,7 +6,9 @@ import {
   chainDiff,
   checkConfig,
   describeConfigChanges,
+  EFFORTS,
   editableConfig,
+  effortsFor,
   policyVersion,
 } from "../src/config-edit.js";
 
@@ -450,4 +452,49 @@ test("warnings the saved policy already has don't need a confirm on later edits"
   assert.equal(preview.existingWarnings.length, 1);
   const { result } = await runCatalogAction("config-apply", { view: read.view, baseVersion: read.version }, sb.opts());
   assert.equal(result.saved, true);
+});
+
+test("checkConfig: Codex max, ultra and persistent are known efforts; ultra and persistent warn about cost", () => {
+  const policy = fixturePolicy();
+  const view = editableConfig(policy);
+  agentView(view, A.qa).overrides = { "gpt-6.3-astra": { modelReasoningEffort: "max" } };
+  let res = checkConfig(applyConfig(policy, view), policy);
+  assert.deepEqual(res.errors, []);
+  assert.ok(!res.warnings.some((w) => /QA Engineer/.test(w)), "max needs no warning");
+
+  agentView(view, A.qa).overrides = { "gpt-6.3-astra": { modelReasoningEffort: "ultra" } };
+  res = checkConfig(applyConfig(policy, view), policy);
+  assert.ok(res.warnings.some((w) => /QA Engineer: effort "ultra" for gpt-6.3-astra runs subagents/.test(w)));
+
+  agentView(view, A.qa).overrides = { "gpt-6.3-astra": { modelReasoningEffort: "persistent" } };
+  res = checkConfig(applyConfig(policy, view), policy);
+  assert.ok(res.warnings.some((w) => /QA Engineer: effort "persistent" for gpt-6.3-astra keeps one run going for hours/.test(w)));
+});
+
+test("checkConfig: with the Codex cache's effort list, a level the model lacks is flagged", () => {
+  const policy = fixturePolicy();
+  const view = editableConfig(policy);
+  const codexEfforts = { "gpt-6.3-astra": ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"] };
+  agentView(view, A.qa).overrides = { "gpt-6.3-astra": { modelReasoningEffort: "minimal" } };
+  const res = checkConfig(applyConfig(policy, view), policy, { codexEfforts });
+  assert.ok(res.warnings.some((w) => /QA Engineer: effort "minimal" for gpt-6.3-astra is not one of low, medium, high, xhigh, max, ultra, persistent/.test(w)));
+  // Without the cache list, minimal is still a known Codex effort.
+  assert.ok(!checkConfig(applyConfig(policy, view), policy).warnings.some((w) => /minimal/.test(w)));
+});
+
+test("effortsFor: the model's own Codex list wins, else the provider list", () => {
+  const codexEfforts = { "gpt-6-luna": ["low", "medium", "high", "xhigh", "max"] };
+  assert.deepEqual(effortsFor("codex", "gpt-6-luna", codexEfforts), ["low", "medium", "high", "xhigh", "max"]);
+  assert.deepEqual(effortsFor("codex", "gpt-unknown", codexEfforts), EFFORTS.codex);
+  assert.deepEqual(effortsFor("claude", "claude-fable-5-2", codexEfforts), EFFORTS.claude);
+});
+
+test("readConfig offers the dashboard each Codex model's own effort list", async () => {
+  const { readConfig } = await import("../src/config-actions.js");
+  const policy = fixturePolicy();
+  const codexEfforts = { "gpt-6.3-astra": ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"] };
+  const res = readConfig({ policy, catalog: { codexEfforts } });
+  assert.deepEqual(res.options.modelEfforts.codex, codexEfforts);
+  assert.ok(res.options.efforts.codex.includes("max"));
+  assert.deepEqual(readConfig({ policy, catalog: {} }).options.modelEfforts.codex, {});
 });
