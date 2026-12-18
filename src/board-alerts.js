@@ -1,7 +1,7 @@
 /**
  * Board alerts: tell the person when something in Paperclip is waiting on
  * them (a question, approval or decision from an agent), with a Windows pop-up
- * on this PC and, optionally, a phone push through ntfy.
+ * on this PC. Nothing is sent off this PC.
  *
  * Paperclip only shows these in the Inbox of its web page and can't push them
  * anywhere by itself, so a question can sit unseen for hours while the agents
@@ -40,7 +40,6 @@ export const DEFAULT_BOARD_ALERT_SETTINGS = {
   remindEveryMinutes: 60,
   kinds: DEFAULT_BOARD_ALERT_KINDS,
   desktop: { enabled: true },
-  phone: { enabled: false, server: "https://ntfy.sh", topic: null, includeTitles: true, linkBaseUrl: null },
 };
 
 export function boardAlertSettings(policy) {
@@ -50,7 +49,6 @@ export function boardAlertSettings(policy) {
     ...raw,
     kinds: Array.isArray(raw.kinds) && raw.kinds.length ? raw.kinds : DEFAULT_BOARD_ALERT_KINDS,
     desktop: { ...DEFAULT_BOARD_ALERT_SETTINGS.desktop, ...(raw.desktop ?? {}) },
-    phone: { ...DEFAULT_BOARD_ALERT_SETTINGS.phone, ...(raw.phone ?? {}) },
   };
 }
 
@@ -120,16 +118,15 @@ function agoText(ms) {
   return m ? `${h} h ${m} min` : `${h} h`;
 }
 
-function itemLine(it, includeTitles) {
+function itemLine(it) {
   const who = it.agentName ? `${it.agentName}: ` : "";
   const ref = it.issueIdentifier ? ` (${it.issueIdentifier})` : "";
-  if (!includeTitles) return `${who}${it.issueIdentifier ?? "an item"} needs you`;
   const what = it.title || it.issueTitle || "needs your answer";
   return `${who}${what}${ref}`;
 }
 
 /** Build one notification for this check. Pure. */
-export function formatBoardAlert({ fresh, reminders, memory, baseUrl, includeTitles = true, nowMs = Date.now() }) {
+export function formatBoardAlert({ fresh, reminders, memory, baseUrl, nowMs = Date.now() }) {
   const all = [...fresh, ...reminders];
   if (!all.length) return null;
   const n = all.length;
@@ -142,7 +139,7 @@ export function formatBoardAlert({ fresh, reminders, memory, baseUrl, includeTit
   } else {
     title = `Paperclip: ${n} things are waiting on you`;
   }
-  const lines = all.slice(0, 3).map((it) => itemLine(it, includeTitles));
+  const lines = all.slice(0, 3).map((it) => itemLine(it));
   if (n > 3) lines.push(`and ${n - 3} more in the Inbox`);
   // Each button opens that exact item; past three items, the last button opens the Inbox.
   const withHref = all.filter((it) => it.href);
@@ -218,38 +215,6 @@ export function showWindowsToast(note, { spawnImpl = spawn, platform = process.p
   });
 }
 
-/**
- * ntfy push. The phone can only open a link it can reach: set
- * `phone.linkBaseUrl` (for example a Tailscale address of this PC) to make the
- * notification open the item; without it the push carries no link, because
- * 127.0.0.1 on a phone is the phone itself.
- */
-export function phonePushRequest(note, phone) {
-  const server = String(phone.server || "https://ntfy.sh").replace(/\/+$/, "");
-  // Plain-ASCII headers: non-ASCII header values are not portable.
-  const ascii = (t) => String(t).replace(/[^\x20-\x7e]/g, "-");
-  const headers = { Title: ascii(note.title), Priority: "high", Tags: "bell" };
-  const linkBase = phone.linkBaseUrl ? String(phone.linkBaseUrl) : null;
-  if (linkBase && note.href) {
-    headers.Click = joinUrl(linkBase, note.href);
-    const links = (note.links ?? []).slice(0, 3);
-    if (links.length) headers.Actions = links.map((l) => `view, ${ascii(l.label).replace(/[,;]/g, " ")}, ${joinUrl(linkBase, l.href)}`).join("; ");
-  }
-  return { url: `${server}/${encodeURIComponent(phone.topic)}`, headers, body: note.body };
-}
-
-export async function sendPhonePush(note, phone, fetchImpl = fetch) {
-  if (!phone?.topic) return { ok: false, error: "no ntfy topic set" };
-  const req = phonePushRequest(note, phone);
-  const res = await fetchImpl(req.url, {
-    method: "POST",
-    signal: AbortSignal.timeout(15_000),
-    headers: req.headers,
-    body: req.body,
-  });
-  return res.ok ? { ok: true } : { ok: false, error: `ntfy ${res.status}` };
-}
-
 async function readMemory(statePath) {
   try {
     return JSON.parse(await fs.readFile(statePath, "utf8"));
@@ -266,7 +231,7 @@ async function writeMemory(statePath, memory) {
 
 /**
  * One check: read the Inbox, announce new or overdue items, remember them.
- * Returns { checked, announced, desktop, phone, error }.
+ * Returns { checked, announced, waiting, desktop, note }.
  */
 export async function runBoardAlertCheck({
   policy,
@@ -279,26 +244,20 @@ export async function runBoardAlertCheck({
   const baseUrl = policy.paperclipBaseUrl;
   const fetchItems = deps.fetchItems ?? ((b, c) => fetchAttentionItems(b, c));
   const toast = deps.showToast ?? showWindowsToast;
-  const push = deps.sendPush ?? sendPhonePush;
   const items = await fetchItems(baseUrl, policy.companyId);
   const memory = await (deps.readMemory ?? readMemory)(statePath);
   const plan = planBoardAlerts({ items, memory, settings, nowMs });
-  const note = formatBoardAlert({ ...plan, baseUrl, includeTitles: true, nowMs });
+  const note = formatBoardAlert({ ...plan, baseUrl, nowMs });
   const out = { checked: true, announced: note?.count ?? 0, waiting: Object.keys(plan.memory.notified).length };
   if (note) {
     if (settings.desktop.enabled) out.desktop = await toast({ ...note, baseUrl }).catch((err) => ({ ok: false, error: err.message }));
-    if (settings.phone.enabled) {
-      // The phone push leaves this PC (ntfy server), so its text can leave out titles.
-      const phoneNote = settings.phone.includeTitles === false ? formatBoardAlert({ ...plan, baseUrl, includeTitles: false, nowMs }) : note;
-      out.phone = await push(phoneNote, settings.phone).catch((err) => ({ ok: false, error: err.message }));
-    }
     out.note = note;
   }
   await (deps.writeMemory ?? writeMemory)(statePath, plan.memory);
   return out;
 }
 
-/** A test notification through every enabled channel, ignoring memory. */
+/** A test pop-up, ignoring memory. */
 export async function sendTestBoardAlert({ policy, deps = {} }) {
   const settings = boardAlertSettings(policy);
   const note = {
@@ -309,6 +268,5 @@ export async function sendTestBoardAlert({ policy, deps = {} }) {
   };
   const out = {};
   if (settings.desktop.enabled) out.desktop = await (deps.showToast ?? showWindowsToast)(note);
-  if (settings.phone.enabled) out.phone = await (deps.sendPush ?? sendPhonePush)(note, settings.phone).catch((err) => ({ ok: false, error: err.message }));
   return out;
 }

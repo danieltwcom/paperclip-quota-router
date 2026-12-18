@@ -5,11 +5,9 @@ import {
   boardAlertSettings,
   fetchAttentionItems,
   normalizeAttentionItem,
-  phonePushRequest,
   formatBoardAlert,
   planBoardAlerts,
   runBoardAlertCheck,
-  sendPhonePush,
   showWindowsToast,
   windowsToastScript,
 } from "../src/board-alerts.js";
@@ -34,12 +32,10 @@ test("settings: defaults, and partial overrides keep the other defaults", () => 
   const s = boardAlertSettings({});
   assert.equal(s.enabled, true);
   assert.equal(s.desktop.enabled, true);
-  assert.equal(s.phone.enabled, false);
+  assert.equal(s.phone, undefined, "no phone channel: nothing leaves this PC");
   assert.ok(s.kinds.includes("issue_thread_interaction"));
   assert.ok(!s.kinds.includes("failed_run"), "failed runs are reports, not asks");
-  const o = boardAlertSettings({ boardAlerts: { phone: { enabled: true, topic: "t" }, remindEveryMinutes: 0 } });
-  assert.equal(o.phone.server, "https://ntfy.sh");
-  assert.equal(o.phone.topic, "t");
+  const o = boardAlertSettings({ boardAlerts: { desktop: {}, remindEveryMinutes: 0 } });
   assert.equal(o.remindEveryMinutes, 0);
   assert.equal(o.desktop.enabled, true);
 });
@@ -103,8 +99,6 @@ test("format: one item names the agent, the question and the task, and links to 
   assert.equal(note.title, "Paperclip: an agent is waiting on you");
   assert.equal(note.body, "CEO: R7 rails · What happens when replay history fills up (DOU-1507)");
   assert.equal(note.url, `${BASE}/DOU/issues/DOU-1507#document-decision`);
-  const bare = formatBoardAlert({ fresh: [question], reminders: [], memory: { notified: {} }, baseUrl: BASE, includeTitles: false, nowMs: NOW });
-  assert.equal(bare.body, "CEO: DOU-1507 needs you");
 });
 
 test("format: several items become one notification; reminders say how long", () => {
@@ -151,30 +145,10 @@ test("toast: runs Windows PowerShell hidden with an encoded command; reports fai
   assert.equal(off.ok, false);
 });
 
-test("phone push: posts to the ntfy topic with an ASCII title", async () => {
-  let req;
-  const fakeFetch = async (url, init) => {
-    req = { url, init };
-    return { ok: true };
-  };
-  const out = await sendPhonePush({ title: "Still waiting · 2 h", body: "CEO: question" }, { server: "https://ntfy.sh/", topic: "dd-abc" }, fakeFetch);
-  assert.deepEqual(out, { ok: true });
-  assert.equal(req.url, "https://ntfy.sh/dd-abc");
-  assert.equal(req.init.method, "POST");
-  assert.equal(req.init.headers.Title, "Still waiting - 2 h");
-  assert.equal(req.init.body, "CEO: question");
-  assert.equal((await sendPhonePush({ title: "t", body: "b" }, { topic: null }, fakeFetch)).ok, false);
-});
-
-test("check: announces through both channels once, then stays quiet; memory is saved", async () => {
-  const policy = {
-    paperclipBaseUrl: BASE,
-    companyId: "c1",
-    boardAlerts: { phone: { enabled: true, topic: "dd-abc", includeTitles: false } },
-  };
+test("check: announces once with a pop-up, then stays quiet; memory is saved", async () => {
+  const policy = { paperclipBaseUrl: BASE, companyId: "c1" };
   let memory = { notified: {} };
   const toasts = [];
-  const pushes = [];
   const deps = {
     fetchItems: async (base, company) => {
       assert.equal(base, BASE);
@@ -189,16 +163,12 @@ test("check: announces through both channels once, then stays quiet; memory is s
       toasts.push(n);
       return { ok: true };
     },
-    sendPush: async (n) => {
-      pushes.push(n);
-      return { ok: true };
-    },
   };
   const first = await runBoardAlertCheck({ policy, nowMs: NOW, deps });
   assert.equal(first.announced, 1);
   assert.equal(toasts.length, 1);
-  assert.match(toasts[0].body, /replay history/, "the PC pop-up always shows the question");
-  assert.equal(pushes[0].body, "CEO: DOU-1507 needs you", "the phone text leaves titles out when asked");
+  assert.match(toasts[0].body, /replay history/);
+  assert.equal(toasts[0].url, `${BASE}/DOU/issues/DOU-1507#document-decision`);
   const second = await runBoardAlertCheck({ policy, nowMs: NOW + MIN, deps });
   assert.equal(second.announced, 0);
   assert.equal(toasts.length, 1);
@@ -207,7 +177,7 @@ test("check: announces through both channels once, then stays quiet; memory is s
 });
 
 test("check: a failed delivery does not throw", async () => {
-  const policy = { paperclipBaseUrl: BASE, companyId: "c1", boardAlerts: { phone: { enabled: true, topic: "t" } } };
+  const policy = { paperclipBaseUrl: BASE, companyId: "c1" };
   const out = await runBoardAlertCheck({
     policy,
     nowMs: NOW,
@@ -215,15 +185,13 @@ test("check: a failed delivery does not throw", async () => {
       fetchItems: async () => [approval],
       readMemory: async () => ({}),
       writeMemory: async () => {},
-      showToast: async () => ({ ok: false, error: "no desktop" }),
-      sendPush: async () => {
-        throw new Error("offline");
+      showToast: async () => {
+        throw new Error("no desktop");
       },
     },
   });
   assert.equal(out.announced, 1);
-  assert.deepEqual(out.phone, { ok: false, error: "offline" });
-  assert.equal(out.desktop.ok, false);
+  assert.deepEqual(out.desktop, { ok: false, error: "no desktop" });
 });
 
 test("links: each item gets its own button; past three, the last one opens the Inbox", () => {
@@ -243,16 +211,4 @@ test("toast: clicking opens the first item; each button opens its own item", () 
   assert.match(script, /launch="http:\/\/localhost:3100\/DOU\/issues\/DOU-1507#document-decision"/);
   assert.match(script, /<action content="Open DOU-1507" activationType="protocol" arguments="http:\/\/localhost:3100\/DOU\/issues\/DOU-1507#document-decision"\/>/);
   assert.match(script, /<action content="Open item" activationType="protocol" arguments="http:\/\/localhost:3100\/DOU\/approvals\/1"\/>/);
-});
-
-test("phone: links only when a reachable address is set", () => {
-  const note = formatBoardAlert({ fresh: [question, approval], reminders: [], memory: { notified: {} }, baseUrl: BASE, nowMs: NOW });
-  const plain = phonePushRequest(note, { topic: "t" });
-  assert.equal(plain.headers.Click, undefined, "127.0.0.1 would open the phone itself");
-  const linked = phonePushRequest(note, { topic: "t", linkBaseUrl: "https://pc.tailnet.ts.net/" });
-  assert.equal(linked.headers.Click, "https://pc.tailnet.ts.net/DOU/issues/DOU-1507#document-decision");
-  assert.equal(
-    linked.headers.Actions,
-    "view, Open DOU-1507, https://pc.tailnet.ts.net/DOU/issues/DOU-1507#document-decision; view, Open item, https://pc.tailnet.ts.net/DOU/approvals/1",
-  );
 });

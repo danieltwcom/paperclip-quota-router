@@ -236,22 +236,18 @@ Before you apply any draft, a **dry run** uses the latest usage reading to list 
 
 A condition task you close yourself stays closed for 24 hours. The plugin needs the `issues.read/create/update` and `issue.comments.create` permissions; Paperclip asks you to approve them once after upgrading.
 
-## Desktop and phone alerts when agents wait on you
+## Desktop alerts when agents wait on you
 
-Paperclip only shows agents' questions, approvals and decisions in the Inbox of its web page. It has no pop-ups, so a question can sit unseen for hours while every task behind it waits. The router reads that Inbox (`GET /api/companies/:id/attention`) every minute and tells you when something is waiting:
+Paperclip only shows agents' questions, approvals and decisions in the Inbox of its web page. It has no pop-ups, so a question can sit unseen for hours while every task behind it waits. The router reads that Inbox (`GET /api/companies/:id/attention`) every minute and shows a **Windows pop-up** on this PC when something is waiting. Clicking it opens the item that needs you (the question, approval or decision itself); each listed item also gets its own "Open DOU-…" button, and past three items the last button opens the Inbox. Nothing is sent off this PC.
 
-- **Windows pop-up** on this PC (on by default). Clicking it opens the item that needs you (the question, approval or decision itself); each listed item also gets its own "Open DOU-…" button, and past three items the last button opens the Inbox.
-- **Phone push** through [ntfy](https://ntfy.sh) (off until you set a topic). Install the ntfy app, subscribe to your topic, and set it in `policy.json`. Anyone who knows the topic name can read its messages, so use a long random one; set `includeTitles: false` to send only the task number. Paperclip listens on 127.0.0.1, which a phone can't reach, so phone alerts carry no link unless you set `linkBaseUrl` to an address of this PC the phone can open (for example over Tailscale); then tapping opens the item and each item gets a button.
-
-Each item is announced once, then again every `remindEveryMinutes` while it is still waiting (0 = never). Several new items in one check become one alert. Archiving or snoozing a card in the Inbox stops its alerts.
+Each item is announced once, then again every `remindEveryMinutes` while it is still waiting (0 = never). Several new items in one check become one pop-up. Archiving or snoozing a card in the Inbox stops its alerts.
 
 ```json
 "boardAlerts": {
   "enabled": true,
   "pollSeconds": 60,
   "remindEveryMinutes": 60,
-  "desktop": { "enabled": true },
-  "phone": { "enabled": true, "server": "https://ntfy.sh", "topic": "paperclip-<long-random-text>", "includeTitles": true, "linkBaseUrl": null }
+  "desktop": { "enabled": true }
 }
 ```
 
