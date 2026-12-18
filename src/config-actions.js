@@ -47,7 +47,7 @@ export function summarizeChanges(lines) {
 
 export function readConfig({ policy, catalog }) {
   return {
-    warnings: checkConfig(policy, policy).warnings,
+    warnings: checkConfig(policy, policy, { codexEfforts: catalog.codexEfforts ?? {} }).warnings,
     view: editableConfig(policy),
     version: policyVersion(policy),
     chains: chainsFor(policy),
@@ -55,6 +55,8 @@ export function readConfig({ policy, catalog }) {
     options: {
       providers: PROVIDERS,
       efforts: EFFORTS,
+      // Per-model Codex efforts from the CLI's model cache (empty until the next model scan).
+      modelEfforts: { codex: catalog.codexEfforts ?? {} },
       tiers: PRIORITY_TIERS,
       available: catalog.available ?? {},
       smoke: catalog.smoke ?? {},
@@ -65,9 +67,10 @@ export function readConfig({ policy, catalog }) {
 /** Check a draft without saving. */
 export function previewConfig({ policy, catalog, view, baseVersion = null, nowMs = Date.now() }) {
   const next = applyConfig(policy, view);
-  const { errors, warnings: all } = checkConfig(next, policy);
+  const opts = { codexEfforts: catalog?.codexEfforts ?? {} };
+  const { errors, warnings: all } = checkConfig(next, policy, opts);
   // Warnings the saved policy already has don't need a confirm on every later edit.
-  const existing = new Set(checkConfig(policy, policy).warnings);
+  const existing = new Set(checkConfig(policy, policy, opts).warnings);
   const warnings = all.filter((w) => !existing.has(w));
   const existingWarnings = all.filter((w) => existing.has(w));
   const stale = Boolean(baseVersion) && baseVersion !== policyVersion(policy);

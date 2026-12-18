@@ -176,7 +176,7 @@ export async function discoverModels({
   }
   // Second source: the providers themselves (no tokens), so new releases show up
   // before Paperclip lists them.
-  let provider = { lists: {}, errors: [], codexCacheAt: null };
+  let provider = { lists: {}, errors: [], codexCacheAt: null, codexEfforts: null };
   try {
     provider = await providerLists({ commands });
   } catch (err) {
@@ -188,6 +188,7 @@ export async function discoverModels({
     providerOnly: merged.providerOnly,
     errors: [...errors, ...provider.errors],
     codexCacheAt: provider.codexCacheAt,
+    codexEfforts: provider.codexEfforts ?? null,
   };
 }
 
@@ -205,6 +206,8 @@ export function recordDiscovery(catalog, found, models, nowMs = Date.now()) {
     available: found.available,
     providerOnly: found.providerOnly ?? [],
     codexCacheAt: found.codexCacheAt ?? null,
+    // Keep the last good effort list when the Codex cache could not be read this time.
+    codexEfforts: found.codexEfforts ?? catalog.codexEfforts ?? {},
     scannedAt: new Date(nowMs).toISOString(),
     newModels: [...(catalog.newModels ?? []).filter((m) => !advised.has(`${m.provider}:${m.id}`)), ...fresh].filter(
       (m, i, arr) => arr.findIndex((x) => x.provider === m.provider && x.id === m.id) === i,

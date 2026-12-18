@@ -55,17 +55,34 @@ export async function fetchAnthropicModels({
   return (Array.isArray(body?.data) ? body.data : []).map((m) => m?.id).filter((id) => typeof id === "string" && id);
 }
 
-/** Codex models from the CLI's own cache (skips entries marked hidden). */
+/**
+ * Codex models from the CLI's own cache (skips entries marked hidden), plus the
+ * reasoning efforts each model accepts (e.g. GPT-6.3 Astra: low..max, ultra, persistent).
+ */
 export async function readCodexModelsCache(cachePath = CODEX_MODELS_CACHE_PATH) {
   const raw = JSON.parse(await fs.readFile(cachePath, "utf8"));
   const list = Array.isArray(raw?.models) ? raw.models : [];
+  const listed = list.filter((m) => m && (m.visibility === undefined || m.visibility === "list"));
+  const idOf = (m) => m.slug ?? m.id;
   return {
-    ids: list
-      .filter((m) => m && (m.visibility === undefined || m.visibility === "list"))
-      .map((m) => m.slug ?? m.id)
-      .filter((id) => typeof id === "string" && id),
+    ids: listed.map(idOf).filter((id) => typeof id === "string" && id),
+    efforts: codexEffortsByModel(listed),
     fetchedAt: typeof raw?.fetched_at === "string" ? raw.fetched_at : null,
   };
+}
+
+/** { modelId: ["low", "medium", ...] } from `supported_reasoning_levels`; models without that list are left out. */
+export function codexEffortsByModel(models) {
+  const out = {};
+  for (const m of Array.isArray(models) ? models : []) {
+    const id = m?.slug ?? m?.id;
+    if (typeof id !== "string" || !id || !Array.isArray(m.supported_reasoning_levels)) continue;
+    const levels = m.supported_reasoning_levels
+      .map((l) => (typeof l === "string" ? l : l?.effort))
+      .filter((e) => typeof e === "string" && /^[a-z]+$/.test(e));
+    if (levels.length) out[id] = [...new Set(levels)];
+  }
+  return out;
 }
 
 /** `agy models` prints "id<TAB>label" lines. */
@@ -89,7 +106,7 @@ export async function listAgyModels(agyCommand, { run = runCli } = {}) {
 }
 
 /**
- * Read all three provider lists. Returns { lists: { claude?, codex?, gemini? }, errors, codexCacheAt }.
+ * Read all three provider lists. Returns { lists: { claude?, codex?, gemini? }, errors, codexCacheAt, codexEfforts }.
  * A failing source is skipped (reported in errors); the others still count.
  */
 export async function readProviderModelLists({ commands = {}, deps = {} } = {}) {
@@ -99,16 +116,18 @@ export async function readProviderModelLists({ commands = {}, deps = {} } = {}) 
   const lists = {};
   const errors = [];
   let codexCacheAt = null;
+  let codexEfforts = null;
   const [a, c, g] = await Promise.allSettled([anthropic(), codex(), agy()]);
   if (a.status === "fulfilled") lists.claude = a.value;
   else errors.push(`claude (Anthropic): ${a.reason?.message ?? a.reason}`);
   if (c.status === "fulfilled") {
     lists.codex = c.value.ids;
     codexCacheAt = c.value.fetchedAt;
+    codexEfforts = c.value.efforts ?? null;
   } else errors.push(`codex (CLI cache): ${c.reason?.message ?? c.reason}`);
   if (g.status === "fulfilled") lists.gemini = g.value;
   else errors.push(`gemini (agy): ${g.reason?.message ?? g.reason}`);
-  return { lists, errors, codexCacheAt };
+  return { lists, errors, codexCacheAt, codexEfforts };
 }
 
 /**

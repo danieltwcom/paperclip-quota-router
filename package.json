@@ -1,6 +1,6 @@
 {
   "name": "paperclip-quota-router",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "description": "Role-aware 3-subscription quota monitor and auto-failover controller for Paperclip AI",
   "type": "module",
   "private": true,

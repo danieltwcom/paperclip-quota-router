@@ -1620,7 +1620,7 @@ function AgentConfigRow({ agent, draft, options, chain, baseChain, update }) {
       const row = draft.models.find((m) => m.id === modelId);
       if (EFFORT_KEYS[provider]) {
         const key = EFFORT_KEYS[provider];
-        const allowed = options.efforts?.[provider] ?? [];
+        const allowed = options.modelEfforts?.[provider]?.[modelId] ?? options.efforts?.[provider] ?? [];
         const current = o[key] ?? "";
         const opts = [["", `default (${row?.effort ?? "high"})`], ...allowed.map((e) => [e, e])];
         if (current && !allowed.includes(current)) opts.push([current, current]);
@@ -2169,7 +2169,7 @@ function ModelChip({ m, index, draft, setDraft, options, isNew, locked, maxRank 
   const pos = peers.indexOf(m);
   const active = m.status === "active";
   const smoke = options.smoke?.[key];
-  const efforts = options.efforts?.[m.provider];
+  const efforts = options.modelEfforts?.[m.provider]?.[m.id] ?? options.efforts?.[m.provider];
   const groups = Object.keys(draft.roleGroups);
   const toggleGroup = (g, on) => {
     const list = (m.groups ?? []).filter((x) => x !== g);
